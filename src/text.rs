@@ -346,8 +346,21 @@ pub fn normalize_numbers(q: &str) -> String {
 pub fn parse(q: &str) -> Parsed {
     let q = normalize_numbers(q);
     let mut out = Parsed::default();
-    for raw in q.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-        let t = raw.trim_matches(|c: char| !c.is_alphanumeric());
+    let trim = |raw: &str| raw.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let mut raws = q.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|r| !r.is_empty()).peekable();
+    while let Some(raw) = raws.next() {
+        let mut t = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let joined;
+        // a letter typed apart from its number belongs to it: "12 a" is "12a" (and when the house has no letter,
+        // the search falls back to "12")
+        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+            let letter = raws.peek().map(|r| trim(r)).filter(|n| n.chars().count() == 1 && n.chars().all(char::is_alphabetic));
+            if let Some(letter) = letter {
+                raws.next();
+                joined = format!("{t}{letter}");
+                t = &joined;
+            }
+        }
         if t.starts_with(|c: char| c.is_ascii_digit()) {
             let lead = t.bytes().take_while(u8::is_ascii_digit).count();
             out.nums.push((crate::build::norm_num(t), lead));
