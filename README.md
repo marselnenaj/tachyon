@@ -74,6 +74,23 @@ curl 'http://127.0.0.1:8789/api?q=stephansp&lat=48.21&lon=16.37&limit=1'
 }
 ```
 
+### Docker
+
+The image holds only the static binary (about 2.5 MB, `FROM scratch`) and runs as user `65534`.
+
+```sh
+docker build -t tachyon .
+
+# Build shards into ./shards (the directory must be writable by uid 65534)
+mkdir -p shards && chmod 777 shards
+zstd -dc photon-dump-austria-1.0-latest.jsonl.zst | docker run --rm -i -v "$PWD/shards:/data" tachyon build --dump - --out /data
+
+# Serve them
+docker run --init -p 8789:8789 -v "$PWD/shards:/data:ro" tachyon
+```
+
+Use `--init` (or `init: true` in Compose) so the container stops at once on `docker stop`.
+
 ### Build the entire planet (~22 minutes on one machine)
 
 ```sh
