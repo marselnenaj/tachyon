@@ -1,0 +1,200 @@
+//! The typo scans' first tests, over a range of the dictionary (P3 of the plan).
+//!
+//! A typo scan looks at every word with the same first letter: its length first (a byte a word), then its letter
+//! mask and its letter pairs (8 bytes each), and only the few that pass get an edit distance. These tests are
+//! written so the compiler can do 32 lengths at once: the lengths of a block of 32 words become one bit mask, and
+//! the masks of the words that pass are tested with plain bit arithmetic. The same code is compiled twice, for
+//! every x86-64 and for one with AVX2 and POPCNT, and the second is chosen at run time when the processor has
+//! them. `scalar_*` are the loops this replaced, kept as the tests' reference.
+
+/// More than `n` bits set, without counting them.
+#[inline(always)]
+fn more_than(mut x: u64, n: usize) -> bool {
+    for _ in 0..n {
+        x &= x.wrapping_sub(1);
+    }
+    x != 0
+}
+
+/// Lengths in a block of 32: bit j set when `lens[j]` is in [a, a + span].
+#[inline(always)]
+fn block_bits(lens: &[u8], a: u8, span: u8) -> u32 {
+    let mut bits = 0u32;
+    for (j, &l) in lens.iter().enumerate() {
+        bits |= ((l.wrapping_sub(a) <= span) as u32) << j;
+    }
+    bits
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn typo_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+    if b < a || lo >= hi {
+        return;
+    }
+    let span = b - a;
+    let mut base = lo;
+    while base < hi {
+        let end = (base + 32).min(hi);
+        let mut bits = block_bits(&lens[base..end], a, span);
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let m = masks[i];
+            if more_than(qm & !m, maxd) || more_than(m & !qm, maxd) || more_than(qp & !pairs[i], 3 * maxd) {
+                continue;
+            }
+            out.push(i as u32);
+        }
+        base = end;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn prefix_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+    if longer == u8::MAX || lo >= hi {
+        return;
+    }
+    let a = longer + 1;
+    let span = u8::MAX - a;
+    let mut base = lo;
+    while base < hi {
+        let end = (base + 32).min(hi);
+        let mut bits = block_bits(&lens[base..end], a, span);
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if more_than(qm & !masks[i], 1) || more_than(qp & !pairs[i], 3) {
+                continue;
+            }
+            out.push(i as u32);
+        }
+        base = end;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn typo_avx2(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+    typo_body(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefix_avx2(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+    prefix_body(lens, masks, pairs, lo, hi, longer, qm, qp, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fast() -> bool {
+    use std::sync::OnceLock;
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        std::env::var_os("TACHYON_NO_SIMD").is_none() && std::env::var_os("ORTOLAN_NO_SIMD").is_none()
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("popcnt")
+            && is_x86_feature_detected!("bmi1")
+    })
+}
+
+/// The words in [lo, hi) of length a..=b whose letters and pairs are within `maxd` typos of the query word's
+/// (`qm`, `qp`), in order, appended to `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn typo(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if fast() {
+        // SAFETY: the processor has AVX2, POPCNT and BMI1 (checked once above)
+        return unsafe { typo_avx2(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out) };
+    }
+    typo_body(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
+}
+
+/// The words in [lo, hi) longer than `longer` that have the query word's letters but one and its pairs but three:
+/// the candidates for a typo in a word still being typed, in order, appended to `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn prefix(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if fast() {
+        // SAFETY: as above
+        return unsafe { prefix_avx2(lens, masks, pairs, lo, hi, longer, qm, qp, out) };
+    }
+    prefix_body(lens, masks, pairs, lo, hi, longer, qm, qp, out)
+}
+
+/// The loop `typo` replaced.
+#[allow(clippy::too_many_arguments)]
+pub fn scalar_typo(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (k, _) in lens[lo..hi].iter().enumerate().filter(|(_, &l)| l >= a && l <= b) {
+        let i = lo + k;
+        let m = masks[i];
+        if (qm & !m).count_ones() as usize > maxd || (m & !qm).count_ones() as usize > maxd || (qp & !pairs[i]).count_ones() as usize > 3 * maxd {
+            continue;
+        }
+        out.push(i as u32);
+    }
+    out
+}
+
+/// The loop `prefix` replaced.
+#[allow(clippy::too_many_arguments)]
+pub fn scalar_prefix(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (k, _) in lens[lo..hi].iter().enumerate().filter(|(_, &l)| l > longer) {
+        let i = lo + k;
+        if (qm & !masks[i]).count_ones() <= 1 && (qp & !pairs[i]).count_ones() <= 3 {
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_as_the_loops_they_replaced() {
+        // a dictionary of pseudo-random words: lengths, masks and pairs with few bits, as real words have
+        let n = 5000;
+        let mut s = 12345u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let lens: Vec<u8> = (0..n).map(|_| (next() % 20) as u8).collect();
+        let masks: Vec<u64> = (0..n).map(|_| next() & next() & next()).collect();
+        let pairs: Vec<u64> = (0..n).map(|_| next() & next() & next()).collect();
+        for t in 0..300 {
+            let qm = next() & next() & next();
+            let qp = next() & next() & next();
+            let lo = (next() % n as u64) as usize;
+            let hi = (lo + (next() % 900) as usize).min(n);
+            let len = (t % 18) as u8 + 1;
+            for maxd in 1..=2usize {
+                let (a, b) = (len.saturating_sub(maxd as u8), len + maxd as u8);
+                let mut got = Vec::new();
+                typo(&lens, &masks, &pairs, lo, hi, a, b, qm, qp, maxd, &mut got);
+                assert_eq!(got, scalar_typo(&lens, &masks, &pairs, lo, hi, a, b, qm, qp, maxd));
+                let mut got = Vec::new();
+                typo_body(&lens, &masks, &pairs, lo, hi, a, b, qm, qp, maxd, &mut got);
+                assert_eq!(got, scalar_typo(&lens, &masks, &pairs, lo, hi, a, b, qm, qp, maxd));
+            }
+            let mut got = Vec::new();
+            prefix(&lens, &masks, &pairs, lo, hi, len, qm, qp, &mut got);
+            assert_eq!(got, scalar_prefix(&lens, &masks, &pairs, lo, hi, len, qm, qp));
+            let mut got = Vec::new();
+            prefix_body(&lens, &masks, &pairs, lo, hi, len, qm, qp, &mut got);
+            assert_eq!(got, scalar_prefix(&lens, &masks, &pairs, lo, hi, len, qm, qp));
+        }
+        // the edges: 255 and 0
+        let mut got = Vec::new();
+        prefix(&[255, 254, 0], &[0; 3], &[0; 3], 0, 3, 254, 0, 0, &mut got);
+        assert_eq!(got, vec![0]);
+    }
+}

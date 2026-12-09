@@ -1,0 +1,213 @@
+//! A small town built into a shard and searched: the whole way from a dump to an answer.
+use tachyon::build::Builder;
+use tachyon::search::Query;
+use tachyon::world::World;
+use tachyon::{dump, text};
+
+const DUMP: &str = r#"{"type":"NominatimDumpFile","content":{"version":"0.1.0","generator":"test","data_timestamp":"2026-01-01T00:00:00+00:00","features":{"sorted_by_country":true}}}
+{"type":"CountryInfo","content":[{"country_code":"at","name":{"name":"Österreich","name:en":"Austria"}},{"country_code":"gr","name":{"name":"Ελλάς","name:en":"Greece"}},{"country_code":"jp","name":{"name":"日本","name:en":"Japan"}}]}
+{"type":"Place","content":[{"object_type":"N","object_id":1,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.7,"name":{"name":"Wien","name:en":"Vienna","name:fr":"Vienne","name:it":"Vienna"},"address":{"state":"Wien"},"country_code":"at","centroid":[16.3725,48.2083],"bbox":[16.18,48.32,16.58,48.11]}]}
+{"type":"Place","content":[{"object_type":"W","object_id":2,"osm_key":"highway","osm_value":"pedestrian","address_type":"street","importance":0.3,"name":{"name":"Mariahilfer Straße"},"address":{"city":"Wien","suburb":"Mariahilf","neighbourhood":"Laimgrube","state":"Wien"},"postcode":"1060","country_code":"at","centroid":[16.3530,48.1985],"bbox":[16.34,48.20,16.36,48.19],"geometry":{"type":"LineString","coordinates":[[16.3400,48.1960],[16.3530,48.1985],[16.3600,48.2000]]}}]}
+{"type":"Place","content":[{"object_type":"N","object_id":3,"osm_key":"place","osm_value":"house","address_type":"house","importance":0.0,"housenumber":"120","address":{"street":"Mariahilfer Straße","city":"Wien","suburb":"Mariahilf","state":"Wien"},"postcode":"1060","country_code":"at","centroid":[16.3401,48.1961]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":4,"osm_key":"place","osm_value":"house","address_type":"house","importance":0.0,"housenumber":"12-16","address":{"street":"Mariahilfer Straße","city":"Wien","suburb":"Mariahilf","state":"Wien"},"postcode":"1060","country_code":"at","centroid":[16.3571,48.1996]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":5,"osm_key":"amenity","osm_value":"pharmacy","address_type":"house","importance":0.1,"name":{"name":"Apotheke zum Löwen"},"housenumber":"3","address":{"street":"Thaliastraße","city":"Wien","suburb":"Ottakring","state":"Wien"},"postcode":"1160","country_code":"at","centroid":[16.3301,48.2121]}]}
+{"type":"Place","content":[{"object_type":"W","object_id":6,"osm_key":"highway","osm_value":"secondary","address_type":"street","importance":0.2,"name":{"name":"Thaliastraße"},"address":{"city":"Wien","suburb":"Ottakring","state":"Wien"},"postcode":"1160","country_code":"at","centroid":[16.3250,48.2120]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":11,"osm_key":"place","osm_value":"house","address_type":"house","importance":0.0,"housenumber":"40","address":{"street":"Thaliastraße","city":"Wien","suburb":"Neulerchenfeld","state":"Wien"},"postcode":"1160","country_code":"at","centroid":[16.3330,48.2118]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":7,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.6,"name":{"name":"Graz"},"address":{"state":"Steiermark"},"country_code":"at","centroid":[15.4395,47.0707]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":8,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.7,"name":{"name":"Αθήνα","name:en":"Athens"},"address":{"state":"Αττική"},"country_code":"gr","centroid":[23.7275,37.9838]}]}
+{"type":"Place","content":[{"object_type":"W","object_id":9,"osm_key":"highway","osm_value":"pedestrian","address_type":"street","importance":0.2,"name":{"name":"Ερμού"},"address":{"city":"Αθήνα","state":"Αττική"},"postcode":"105 63","country_code":"gr","centroid":[23.7300,37.9765]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":10,"osm_key":"man_made","osm_value":"tower","address_type":"house","importance":0.5,"name":{"name":"東京タワー","name:en":"Tokyo Tower"},"address":{"city":"港区","state":"東京都"},"country_code":"jp","centroid":[139.7454,35.6586]}]}
+"#;
+
+fn world(name: &str) -> World {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut date = String::new();
+    let mut countries = std::collections::BTreeMap::new();
+    let mut builders: Vec<Builder> = Vec::new();
+    dump::read(DUMP.as_bytes(), 2, |ev| match ev {
+        dump::Event::Header(d) => date = d,
+        dump::Event::Countries(c) => countries.extend(c),
+        dump::Event::Place(p) => {
+            if builders.last().is_none_or(|b| b.cc != p.cc) {
+                let mut b = Builder::new(&p.cc, text::country_langs(&p.cc));
+                b.countries.insert(p.cc.clone(), countries[&p.cc].clone());
+                builders.push(b);
+            }
+            builders.last_mut().unwrap().add(&p);
+        }
+    })
+    .unwrap();
+    assert_eq!(date, "2026-01-01");
+    for b in builders {
+        let file = dir.join(format!("{}.idx", b.cc));
+        b.finish(&file, "test").unwrap();
+    }
+    World::open(&dir).unwrap()
+}
+
+fn first(w: &World, q: &str, at: Option<(f64, f64)>) -> String {
+    let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None };
+    let hits = w.search(&p);
+    let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    let p = &json["features"][0]["properties"];
+    [&p["name"], &p["street"], &p["housenumber"], &p["city"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+const WIEN: Option<(f64, f64)> = Some((16.37, 48.21));
+
+#[test]
+fn finds_places_streets_and_house_numbers() {
+    let w = world("basic");
+    assert_eq!(w.shards.len(), 3);
+    assert_eq!(first(&w, "Wien", WIEN), "Wien");
+    assert_eq!(first(&w, "Graz", WIEN), "Graz");
+    assert_eq!(first(&w, "Mariahilfer Straße", WIEN), "Mariahilfer Straße Wien");
+    assert_eq!(first(&w, "Mariahilfer Straße 120", WIEN), "Mariahilfer Straße 120 Wien");
+}
+
+#[test]
+fn a_house_is_found_by_the_part_of_the_town_it_lies_in() {
+    // the street's entry names Ottakring; this house names Neulerchenfeld
+    let w = world("parts");
+    assert_eq!(first(&w, "Thaliastraße 40, Neulerchenfeld", None), "Thaliastraße 40 Wien");
+    assert_eq!(first(&w, "Thaliastraße 40, Wien", None), "Thaliastraße 40 Wien");
+}
+
+#[test]
+fn forgives_how_people_type() {
+    let w = world("typing");
+    // written together, with ss, abbreviated, half typed, with a typo, by its sound
+    for q in ["mariahilferstrasse", "Mariahilfer Str.", "mariahi", "Mariahilfer Strase", "Mariahlifer Straße"] {
+        assert_eq!(first(&w, q, WIEN), "Mariahilfer Straße Wien", "{q}");
+    }
+    assert_eq!(first(&w, "Daliastraße", WIEN), "Thaliastraße Wien");
+    // a number inside a range on the house
+    assert_eq!(first(&w, "Mariahilfer Straße 14", WIEN), "Mariahilfer Straße 12-16 Wien");
+}
+
+#[test]
+fn finds_objects_by_kind_and_street() {
+    let w = world("kinds");
+    assert!(first(&w, "Apotheke", WIEN).starts_with("Apotheke zum Löwen"));
+    assert!(first(&w, "pharmacy", WIEN).starts_with("Apotheke zum Löwen"));
+    assert!(first(&w, "Apotheke Thaliastraße", WIEN).starts_with("Apotheke zum Löwen"));
+}
+
+#[test]
+fn reads_other_scripts() {
+    let w = world("scripts");
+    let athens = Some((23.73, 37.98));
+    assert_eq!(first(&w, "Αθήνα", athens), "Αθήνα");
+    assert_eq!(first(&w, "athina", athens), "Αθήνα");
+    assert_eq!(first(&w, "Athens", athens), "Αθήνα");
+    assert_eq!(first(&w, "ermou athina", athens), "Ερμού Αθήνα");
+    let tokyo = Some((139.75, 35.66));
+    assert!(first(&w, "東京タワー", tokyo).starts_with("東京タワー"));
+    assert!(first(&w, "東京タ", tokyo).starts_with("東京タワー"));
+    assert!(first(&w, "Tokyo Tower", tokyo).starts_with("東京タワー"));
+}
+
+#[test]
+fn answers_what_is_at_a_point() {
+    let w = world("reverse");
+    let hits = w.reverse(16.3401, 48.1961, 1, 1.0);
+    let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+    let p = &json["features"][0]["properties"];
+    assert_eq!(p["street"], "Mariahilfer Straße");
+    assert_eq!(p["housenumber"], "120");
+    assert_eq!(p["country"], "Austria");
+    assert_eq!(p["countrycode"], "AT");
+}
+
+#[test]
+fn walks_the_dictionary_as_it_gets_single_words() {
+    let w = world("walk");
+    for s in &w.shards {
+        let dict = s.dict();
+        let all: Vec<u32> = (0..dict.len).collect();
+        // every word, every other word, and a few far apart
+        for ids in [all.clone(), all.iter().copied().step_by(2).collect(), all.iter().copied().step_by(7).collect()] {
+            let mut got = Vec::new();
+            let mut buf = String::new();
+            dict.walk(&ids, &mut buf, |i, t| got.push((i, t.to_string())));
+            let want: Vec<(u32, String)> = ids.iter().map(|&i| (i, dict.string(i))).collect();
+            assert_eq!(got, want);
+        }
+    }
+}
+
+#[test]
+fn opening_again_keeps_the_shards_whose_files_are_the_same() {
+    let w = world("keep");
+    let dir = std::path::PathBuf::from(&w.source);
+    let again = World::open_keeping(&dir, Some(&w)).unwrap();
+    assert_eq!(again.shards.len(), w.shards.len());
+    assert!(again.shards.iter().all(|s| w.shards.iter().any(|o| std::sync::Arc::ptr_eq(o, s))));
+    // a shard replaced by a copy (a new inode) is opened anew, the others are kept
+    let at = dir.join("at.idx");
+    let copy = dir.join("at.idx.new");
+    std::fs::copy(&at, &copy).unwrap();
+    std::fs::rename(&copy, &at).unwrap();
+    let third = World::open_keeping(&dir, Some(&again)).unwrap();
+    let kept = third.shards.iter().filter(|s| again.shards.iter().any(|o| std::sync::Arc::ptr_eq(o, s))).count();
+    assert_eq!(kept, w.shards.len() - 1);
+    // and a shard warms within its budget
+    let mut budget = 1 << 30;
+    let n = third.shards[0].warm(0, &mut budget);
+    assert!(n > 0 && budget == (1 << 30) - n);
+    let mut none = 0;
+    assert_eq!(third.shards[0].warm(1, &mut none), 0);
+}
+
+#[test]
+fn writes_the_same_json_as_the_tree_did() {
+    let w = world("json");
+    for q in ["Wien", "Mariahilfer Straße 120", "Mariahilfer Straße 14", "Apotheke", "Αθήνα", "東京タワー", "Graz", "Thaliastraße 3"] {
+        for at in [WIEN, None] {
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 10, bbox: None, typos: true, zoom: None };
+            let hits = w.search(&p);
+            for lang in ["", "en", "de"] {
+                assert_eq!(w.photon_json(&hits, lang), w.photon_json_tree(&hits, lang), "{q} {lang}");
+            }
+        }
+    }
+    for (lon, lat) in [(16.3401, 48.1961), (23.73, 37.98)] {
+        let hits = w.reverse(lon, lat, 5, 1.0);
+        assert_eq!(w.photon_json(&hits, "en"), w.photon_json_tree(&hits, "en"));
+    }
+}
+
+#[test]
+fn multilang_locality_filter_and_reverse_street_lines() {
+    let w = world("v3");
+    // translated names: fr and it
+    let p = Query { q: "Wien".into(), lon: WIEN.map(|a| a.0), lat: WIEN.map(|a| a.1), limit: 3, bbox: None, typos: true, zoom: None };
+    let hits = w.search(&p);
+    let fr: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
+    assert_eq!(fr["features"][0]["properties"]["name"], "Vienne");
+    let it: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "it")).unwrap();
+    assert_eq!(it["features"][0]["properties"]["name"], "Vienna");
+    assert_eq!(w.photon_json(&hits, "fr"), w.photon_json_tree(&hits, "fr"));
+    // locality indexed in adm_words
+    assert_eq!(first(&w, "Mariahilfer Straße, Laimgrube", None), "Mariahilfer Straße Wien");
+    // >32 numbers in query does not panic
+    let many_nums = (1..=40).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+    let q = Query { q: format!("Mariahilfer Straße {many_nums}"), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None };
+    let _ = w.search(&q);
+    // highway:!footway filter semantics
+    let f = tachyon::world::Filter::parse(&["highway:!footway"], &[]);
+    assert_eq!(f.include, vec![(Some("highway".into()), None)]);
+    assert_eq!(f.exclude, vec![(Some("highway".into()), Some("footway".into()))]);
+    // reverse finds street along its polyline far from its centroid (16.3530 -> 16.3450)
+    let rev = w.reverse(16.3450, 48.1970, 3, 1.0);
+    let rj: serde_json::Value = serde_json::from_str(&w.photon_json(&rev, "")).unwrap();
+    assert_eq!(rj["features"][0]["properties"]["name"], "Mariahilfer Straße");
+    assert!(rev[0].score < 30.0, "polyline distance should be < 30 m, got {}", rev[0].score);
+    // WordBloom: every indexed word and 3-char prefix passes, unknown words are filtered out
+    let at = w.shards.iter().find(|s| s.meta.cc == "at").unwrap();
+    assert!(at.may_have_word("mariahilfer"));
+    assert!(at.may_have_prefix("mar"));
+    assert!(at.may_have_word("wien"));
+    assert!(!at.may_have_word("zzzzunknownwordxyz123"));
+}
