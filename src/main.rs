@@ -41,7 +41,7 @@ fn worldwide(p: &Place) -> bool {
     match p.kind {
         // every town, village and part of a town: a question that names one finds its country
         Kind::Place => !matches!(p.value.as_str(), "isolated_dwelling" | "farm" | "locality" | "islet"),
-        Kind::Poi => p.importance >= 0.45,
+        Kind::Poi => p.importance >= 0.38,
         _ => false,
     }
 }

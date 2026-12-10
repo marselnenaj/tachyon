@@ -1135,6 +1135,14 @@ fn run(
             }
         }
     }
+    // Issue #28 & lettered postcodes (e.g. "9490 Vaduz", "1012 AB"): a 3+ digit number that appears in the
+    // dictionary (such as a `place=postcode` feature whose name is the postcode) is gathered alongside text words
+    // so locality-qualified or mixed postcode queries find the postcode feature itself.
+    for (k, &nw_id) in num_word.iter().enumerate() {
+        if nw_id != NONE && nums[k].1 >= 3 && s.post_bytes(nw_id, nw_id + 1) <= CAP_BYTES {
+            cands.extend(s.postings(nw_id).take(512));
+        }
+    }
     // (entry numbers are ranks: the first are the most important)
     cands.sort_unstable();
     cands.dedup();
@@ -1221,8 +1229,8 @@ fn run(
         let (mut covered, mut exact) = (0u32, 0u32);
         let mut split_part = false;
         let mut num_named = 0u32;
-        // which query words a name names at all, exactly, and which another name or spelling of it names exactly
-        let (mut name_mask, mut exact_name_mask, mut alt_mask) = (0u32, 0u32, 0u32);
+        // which query words a name names at all, exactly, and which another name or spelling of it names
+        let (mut name_mask, mut exact_name_mask, mut alt_mask, mut alt_any_mask) = (0u32, 0u32, 0u32, 0u32);
         let named = nn + e.nx as usize;
         for (j, &t) in toks[..n].iter().enumerate() {
             let role = if j < nw {
@@ -1265,8 +1273,11 @@ fn run(
                 if r >= 0.999 {
                     exact_name_mask |= 1 << i;
                 }
-                if j >= nw && r >= 0.999 {
-                    alt_mask |= 1 << i;
+                if j >= nw {
+                    alt_any_mask |= 1 << i;
+                    if r >= 0.999 {
+                        alt_mask |= 1 << i;
+                    }
                 }
                 if j < nw && j < 32 {
                     covered |= 1 << j;
@@ -1303,7 +1314,7 @@ fn run(
                     if r > 0.0 {
                         any = true;
                         cb[i] = cb[i].max(r * 0.8);
-                        if (r >= 0.85 || (i == nt - 1 && pre > 0.0)) && i < 32 {
+                        if (r >= 0.85 || (i == nt - 1 && pre > 0.0 && exp[i].chars >= 4.0)) && i < 32 {
                             cm |= 1 << i;
                         }
                     }
@@ -1408,15 +1419,17 @@ fn run(
         if cov == 0.0 && split_part {
             cov = 0.6;
         }
-        // found by another of its names ("Athens" for Αθήνα, "Beograd" for Београд): as good as most of the name
-        if alt_mask != 0 {
-            cov = cov.max(0.8 * alt_mask.count_ones() as f32 / name_mask.count_ones() as f32);
+        // found by another of its names ("Athens" for Αθήνα, "Lisbon"/"Lisbn" for Lisboa, "Toky" for Tokyo):
+        // as good as most of the name, including prefix/typo matches on alternate names
+        if alt_any_mask != 0 && name_mask != 0 {
+            cov = cov.max(0.8 * alt_any_mask.count_ones() as f32 / name_mask.count_ones() as f32);
         }
         let mut full_exact = unmatched == 0 && exact & all_words == all_words;
-        // When a place (`kind == 0`) matches its English or translated display name completely
-        // ("Rome" -> Roma, "Athens" -> Αθήνα, "Venice" -> Venezia, "Cologne" -> Köln, "Vienna" -> Wien),
-        // score it on par with an exact local-name match so major cities do not lose to small namesakes.
-        if e.kind == 0 && alt_mask != 0 && unmatched == 0 && !full_exact {
+        // When a place (`kind == 0`) or named landmark/POI (`kind == 2`) matches its English or translated display
+        // name completely ("Rome" -> Roma, "Athens" -> Αθήνα, "Eiffel Tower" -> Tour Eiffel, "Colosseum" -> Colosseo,
+        // "Tokyo" -> 東京都), score it on par with an exact local-name match so major cities and landmarks do not lose
+        // to small namesakes or replicas.
+        if (e.kind == 0 || e.kind == 2) && alt_mask != 0 && unmatched == 0 && !full_exact {
             let matches_full = |sid: u32, buf: &mut String| -> bool {
                 if sid == NONE {
                     return false;
@@ -1454,8 +1467,11 @@ fn run(
             score += (place_hits as f32 * 0.35).min(0.70);
         }
         if kind_town {
-            // (an object of that kind in that town, before one that only has the word in its name)
-            score += 2.5;
+            // (an object of that kind in that town, before one that only has the word in its name;
+            // scaled down when only a distant county/state matches and kept below an exact full-name
+            // landmark like "Central Park" or "Temple Bar")
+            let near_town = (0..nt).any(|i| !cls[i] && (adm_near_exact & (1 << i) != 0));
+            score += if near_town { 1.85 } else { 1.1 };
         }
         score += match (e.kind, e.rank >> 4) {
             (0, 1) => 0.6,

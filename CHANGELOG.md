@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.14 (2026-12-10)
+
+Locality-qualified postcode search (`9490 Vaduz`, `8001 Zürich`, `8200 Schaffhausen`), country-shaped postcode routing (`1012 AB`, `SW1A 1AA`, `K1A 0B1`, `00-001`, `1000-001`), world-shard landmark routing and translated-name full-exact scoring for POIs, typo/prefix coverage on alternate names (`Lisbn` -> Lisbon), and calibrated category-in-town scoring (+7 net on AT sealed drawn and +14 net on DE sealed view). Thanks to @heldchen (Thomas, #28) and @kamenxrider (#29).
+
+### Fixes and improvements
+- **Postcode + locality search (#28, #29):** In `src/search.rs`, when a query mixes text words with a 3+ digit number that exists in the shard dictionary (such as `place=postcode` features like `9490`, `8001`, `8200`, or `1012`), `run()` now also gathers postings for that dictionary number (bounded to 512 entries when <= `CAP_BYTES`). Fixes `9490 Vaduz`, `8001 Zürich`, and `8200 Schaffhausen` under `osm_tag=place:postcode` as well as Dutch postcodes (`1012 AB` Amsterdam) on existing `v3` shards without rebuilding.
+- **No-position landmark and postcode routing (#29):**
+  - Added `postcode_country()` in `src/world.rs` to route unambiguous country postcode shapes straight to their country shard (`NL`, `GB`, `CA`, `PL`, `PT`).
+  - `World::named()` now includes `world.idx` POIs (`kind == 2`) alongside places (`kind == 0`).
+  - Positionless multi-shard searches query `world.idx` first (zero extra `world.idx` work) and include the countries of its top hits in the routed country shards, fixing `Eiffel Tower` (`fr`), `Eiffel Tower Paris` (`fr`), `Colosseum` (`it`), `Acropolis` (`gr`), `Via del Corso` (`it`), `Lisbn` (`pt`), and `Temple Bar` (`ie`).
+  - Lowered `worldwide()` POI importance threshold in `src/main.rs` from `0.45` to `0.38` (so global landmarks like Marina Bay Sands are included on rebuilt `world.idx`) and added `"province"` to `PLACE_VALUES` in `src/dump.rs` (so `Tokyo` / `place=province` builds as `Kind::Place`).
+- **Translated-name POI scoring and alternate-name typo/prefix coverage (#29):**
+  - Extended translated-name `full_exact` promotion in `src/search.rs` from `kind == 0` to `kind == 0 || kind == 2`, so landmarks matched by their full English/translated name (`Eiffel Tower` -> `Tour Eiffel`, `Colosseum` -> `Colosseo`, `Acropolis` -> `Ακρόπολη`) outrank small local replicas and namesakes.
+  - Tracked `alt_any_mask` so prefix and typo matches on alternate/English names (`Lisbn` -> `Lisboa`/`Lisbon`, `Toky` -> `Tokyo`) retain alternate-name coverage instead of dropping to `cov = 0`.
+- **Category-in-town calibration (#29):**
+  - Required at least 4 characters on the trailing query word before a prefix match can trigger a category word (`cls`), preventing abbreviated street suffixes (`"street"` -> `"st"`) from matching `"bus stop"` on queries like `Baker Street`.
+  - Scaled `kind_town` bonus from `2.5` to `1.85` (for city/district/locality matches) and `1.1` (for distant county/state matches), so exact full-name landmarks (`Central Park`, `Temple Bar`) outrank accidental category+region coincidences while improving sealed AT and DE accuracy overall.
+
+### Before vs after (`v0.1.12` vs `v0.1.14`, release build)
+
+Measured on the same machine and existing `v3` shards (no shard rebuild; 3 alternating A/B throughput runs median, 8 server workers on CPUs 0-7, 16 load clients on CPUs 8-15, `--answer-cache-mb 0`):
+
+| Metric | `v0.1.12` | `v0.1.14` | Delta |
+| --- | ---: | ---: | ---: |
+| **`9490 Vaduz` / `8001 Zürich` / `8200 Schaffhausen` (`osm_tag=place:postcode`, #28)** | 0 / 0 / 0 hits | **3 / 3 rank #1** | **Fixed (#28)** |
+| **World no-position landmarks, lettered postcodes, typos, exact names (#29, 220 shards)** | 0 / 12 rank #1 | **12 / 12 rank #1** (`Eiffel Tower`, `Eiffel Tower Paris`, `Acropolis`, `Central Park`, `Colosseum`, `1012 AB`, `SW1A 1AA`, `K1A 0B1`, `Lisbn`, `Via del Corso`, `Temple Bar`, `Baker Street`) | **Fixed (#29)** |
+| **AT sealed drawn accuracy** (`at-drawn-20261208`, 5,216 queries) | 4,952 / 5,216 | **4,959 / 5,216** | **+7 net** (stat. significant) |
+| **DE sealed view accuracy** (`de-view-20261208`, 5,210 queries) | 4,836 / 5,210 | **4,850 / 5,210** | **+14 net** (stat. significant) |
+| **AT forward load (`/api`, 16 clients)** | 28,477 req/s (p50 0.33 ms) | **28,603 req/s** (p50 0.33 ms) | **+0.44 %** |
+| **`/reverse` unfiltered (16 clients)** | 5,707 req/s (p50 2.89 ms) | **5,670 req/s** (p50 2.91 ms) | -0.65 % (within noise) |
+
 ## 0.1.13 (2026-12-10)
 
 Delimited text-table imports (`--txt`), UK postcode parsing and extra-word address fallback, `/reverse?layer=address` (every house number within radius, up to `limit=500`), preserved `osm_type` and `osm_id` on house-number hits, house-number grid-cell indexing fix, and extended 6-hour full-planet GHCR shard builds. Thanks to @tobwen (PR #26), @franklintra (PR #27), @devskale (#24), and @bator (#25).

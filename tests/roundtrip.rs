@@ -1264,3 +1264,300 @@ fn house_number_hits_preserve_osm_type_and_osm_id() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn postcode_with_locality_and_lettered_postcodes_match() {
+    // issue #28: "9490 Vaduz" with osm_tag=place:postcode must find the 9490 postcode feature in Vaduz.
+    // issue #29.2: lettered postcodes ("1012 AB", "SW1A 1AA") route straight to nl / gb without lat/lon.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-pc-locality", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Liechtenstein shard
+    {
+        let mut b = Builder::new("li", text::country_langs("li"));
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Place,
+            key: "place".into(),
+            value: "town".into(),
+            names: vec!["Vaduz".into()],
+            postcode: "9490".into(),
+            cc: "li".into(),
+            lon: 9.5215,
+            lat: 47.1410,
+            importance: 0.5,
+            atype: "city".into(),
+            ..Default::default()
+        });
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "place".into(),
+            value: "postcode".into(),
+            names: vec!["9490".into()],
+            postcode: "9490".into(),
+            city: "Vaduz".into(),
+            cc: "li".into(),
+            lon: 9.5215,
+            lat: 47.1410,
+            importance: 0.25,
+            atype: "other".into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join("li.idx"), "test").unwrap();
+    }
+    // Netherlands shard
+    {
+        let mut b = Builder::new("nl", text::country_langs("nl"));
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "place".into(),
+            value: "postcode".into(),
+            names: vec!["1012 AB".into()],
+            postcode: "1012 AB".into(),
+            city: "Amsterdam".into(),
+            cc: "nl".into(),
+            lon: 4.895,
+            lat: 52.375,
+            importance: 0.25,
+            atype: "other".into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join("nl.idx"), "test").unwrap();
+    }
+    // Great Britain shard
+    {
+        let mut b = Builder::new("gb", text::country_langs("gb"));
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "place".into(),
+            value: "postcode".into(),
+            names: vec!["SW1A 1AA".into()],
+            postcode: "SW1A 1AA".into(),
+            city: "London".into(),
+            cc: "gb".into(),
+            lon: -0.1419,
+            lat: 51.5014,
+            importance: 0.25,
+            atype: "other".into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join("gb.idx"), "test").unwrap();
+    }
+    // Minimal world shard knowing Vaduz -> li
+    {
+        let mut b = Builder::new("world", 0);
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Place,
+            key: "place".into(),
+            value: "town".into(),
+            names: vec!["Vaduz".into()],
+            cc: "li".into(),
+            lon: 9.5215,
+            lat: 47.1410,
+            importance: 0.5,
+            atype: "city".into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join("world.idx"), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    let flt = std::sync::Arc::new(tachyon::world::Filter::parse(&["place:postcode"], &[]));
+    let hits = w.search(&Query { q: "9490 Vaduz".into(), limit: 5, typos: true, filter: Some(flt), ..Default::default() });
+    assert_eq!(hits.len(), 1);
+    let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+    assert_eq!(j["features"][0]["properties"]["name"], "9490");
+    assert_eq!(j["features"][0]["properties"]["city"], "Vaduz");
+
+    let (nl_hits, nl_asked) = w.search_traced(&Query { q: "1012 AB".into(), limit: 5, typos: true, ..Default::default() });
+    assert!(nl_asked.iter().any(|&i| w.shards[i].meta.cc == "nl"));
+    let jnl: serde_json::Value = serde_json::from_str(&w.photon_json(&nl_hits, "en")).unwrap();
+    assert_eq!(jnl["features"][0]["properties"]["name"], "1012 AB");
+    assert_eq!(jnl["features"][0]["properties"]["city"], "Amsterdam");
+
+    let (gb_hits, gb_asked) = w.search_traced(&Query { q: "SW1A 1AA".into(), limit: 5, typos: true, ..Default::default() });
+    assert!(gb_asked.iter().any(|&i| w.shards[i].meta.cc == "gb"));
+    let jgb: serde_json::Value = serde_json::from_str(&w.photon_json(&gb_hits, "en")).unwrap();
+    assert_eq!(jgb["features"][0]["properties"]["name"], "SW1A 1AA");
+    assert_eq!(jgb["features"][0]["properties"]["city"], "London");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn landmarks_translated_names_and_exact_names_beat_replicas_and_category_hits() {
+    // issue #29: (1) world.idx POIs route to their country and score translated full names on par with local names,
+    // (2) typos on alternate names keep coverage ("Lisbn" -> Lisbon), and
+    // (3) exact full names ("Central Park", "Temple Bar", "Baker Street") beat category/bus-stop coincidences.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-world-routing", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let eiffel_fr = tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "man_made".into(),
+        value: "tower".into(),
+        names: vec!["Tour Eiffel".into(), "Eiffel Tower".into()],
+        name_en: "Eiffel Tower".into(),
+        city: "Paris".into(),
+        cc: "fr".into(),
+        lon: 2.2945,
+        lat: 48.8584,
+        importance: 0.72,
+        osm_type: b'W',
+        osm_id: 5013364,
+        atype: "house".into(),
+        ..Default::default()
+    };
+    let eiffel_us = tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "tourism".into(),
+        value: "attraction".into(),
+        names: vec!["Eiffel Tower".into()],
+        city: "Paris".into(),
+        cc: "us".into(),
+        lon: -95.524,
+        lat: 33.639,
+        importance: 0.15,
+        osm_type: b'N',
+        osm_id: 999,
+        atype: "house".into(),
+        ..Default::default()
+    };
+    let lisboa = tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Lisboa".into(), "Lisbon".into()],
+        name_en: "Lisbon".into(),
+        cc: "pt".into(),
+        lon: -9.139,
+        lat: 38.722,
+        importance: 0.78,
+        osm_type: b'R',
+        osm_id: 5400890,
+        atype: "city".into(),
+        ..Default::default()
+    };
+    let lison = tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "village".into(),
+        names: vec!["Lison".into()],
+        cc: "fr".into(),
+        lon: -1.038,
+        lat: 49.241,
+        importance: 0.25,
+        osm_type: b'R',
+        osm_id: 1111,
+        atype: "city".into(),
+        ..Default::default()
+    };
+    let temple_bar = tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "quarter".into(),
+        names: vec!["Temple Bar".into()],
+        city: "Dublin".into(),
+        cc: "ie".into(),
+        lon: -6.264,
+        lat: 53.345,
+        importance: 0.45,
+        atype: "locality".into(),
+        ..Default::default()
+    };
+    let fr_bar = tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "bar".into(),
+        names: vec!["Bar des Negociants".into()],
+        city: "Beaurepaire".into(),
+        district: "Le Temple".into(),
+        cc: "fr".into(),
+        lon: 5.05,
+        lat: 45.34,
+        importance: 0.1,
+        atype: "house".into(),
+        ..Default::default()
+    };
+    let baker_st = tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "trunk".into(),
+        names: vec!["Baker Street".into()],
+        city: "London".into(),
+        cc: "gb".into(),
+        lon: -0.157,
+        lat: 51.522,
+        importance: 0.4,
+        atype: "street".into(),
+        ..Default::default()
+    };
+    let bus_stop = tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "highway".into(),
+        value: "bus_stop".into(),
+        names: vec!["Stanford Road".into()],
+        street: "Baker Street".into(),
+        locality: "Baker Street".into(),
+        city: "Orsett".into(),
+        cc: "gb".into(),
+        lon: 0.356,
+        lat: 51.500,
+        importance: 0.05,
+        atype: "house".into(),
+        ..Default::default()
+    };
+
+    // world, fr, us, pt, ie, gb
+    {
+        let mut b = Builder::new("world", 0);
+        for p in [&eiffel_fr, &lisboa, &lison, &temple_bar] {
+            b.add(p);
+        }
+        b.finish(&dir.join("world.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("fr", text::country_langs("fr"));
+        b.add(&eiffel_fr);
+        b.add(&lison);
+        b.add(&fr_bar);
+        b.finish(&dir.join("fr.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("us", text::country_langs("us"));
+        b.add(&eiffel_us);
+        b.finish(&dir.join("us.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("pt", text::country_langs("pt"));
+        b.add(&lisboa);
+        b.finish(&dir.join("pt.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("ie", text::country_langs("ie"));
+        b.add(&temple_bar);
+        b.finish(&dir.join("ie.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("gb", text::country_langs("gb"));
+        b.add(&baker_st);
+        b.add(&bus_stop);
+        b.finish(&dir.join("gb.idx"), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    let top_cc_name = |q: &str| -> (String, String) {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &j["features"][0]["properties"];
+        (p["countrycode"].as_str().unwrap_or("").to_string(), p["name"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(top_cc_name("Eiffel Tower"), ("FR".into(), "Eiffel Tower".into()));
+    assert_eq!(top_cc_name("Eiffel Tower Paris"), ("FR".into(), "Eiffel Tower".into()));
+    assert_eq!(top_cc_name("Lisbn"), ("PT".into(), "Lisbon".into()));
+    assert_eq!(top_cc_name("Temple Bar"), ("IE".into(), "Temple Bar".into()));
+    assert_eq!(top_cc_name("Baker Street"), ("GB".into(), "Baker Street".into()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

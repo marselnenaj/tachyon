@@ -331,7 +331,7 @@ struct PlaceLine {
     content: OneOrMany,
 }
 
-const PLACE_VALUES: [&str; 17] = [
+const PLACE_VALUES: [&str; 18] = [
     "city",
     "town",
     "village",
@@ -348,6 +348,7 @@ const PLACE_VALUES: [&str; 17] = [
     "borough",
     "country",
     "state",
+    "province",
     "county",
 ];
 

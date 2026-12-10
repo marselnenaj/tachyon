@@ -283,8 +283,8 @@ impl World {
     }
 
     /// The shards a query without a map position goes to, and how many of them were chosen for knowing every
-    /// word as typed.
-    fn route(&self, p: &Query) -> (Vec<usize>, usize) {
+    /// word as typed. `extra` carries country shards already identified by searching `world.idx`.
+    fn route(&self, p: &Query, extra: &[usize]) -> (Vec<usize>, usize) {
         if self.shards.len() == 1 {
             return (vec![0], 0);
         }
@@ -295,8 +295,21 @@ impl World {
                 picked.push(i)
             }
         };
-        // the countries of the places the query names (restricted to bbox when given)
         let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
+        // Unambiguous country postcode shapes (NL, GB, CA, PL, PT) route straight to their country shard.
+        if let Some(cc) = postcode_country(&p.q) {
+            if let Some(i) = self.shards.iter().position(|s| s.meta.cc == cc) {
+                if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
+                    pick(i, &mut picked);
+                }
+            }
+        }
+        for &i in extra {
+            if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
+                pick(i, &mut picked);
+            }
+        }
+        // the countries of the places and landmarks the query names (restricted to bbox when given)
         for i in self.named(p) {
             if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
                 pick(i, &mut picked);
@@ -334,7 +347,7 @@ impl World {
             if let Some(t) = dict.find(word) {
                 for e in g.postings(t).take(24) {
                     let ent = g.ent(e);
-                    if ent.kind == 0 && ent.adm != NONE {
+                    if (ent.kind == 0 || ent.kind == 2) && ent.adm != NONE {
                         let cc = g.adm(ent.adm).cc;
                         if let Some(slot) = by_cc.iter_mut().find(|x| x.0 == cc) {
                             slot.1 |= 1 << wi;
@@ -366,8 +379,34 @@ impl World {
         if let (Some(lon), Some(lat), true) = (p.lon, p.lat, self.shards.len() > 1) {
             return self.search_view(p, lon, lat);
         }
-        let (shards, guessed) = self.route(p);
-        let (hits, mut asked) = self.ask(p, &shards, guessed);
+        // Query `world.idx` first when present (at zero extra cost) so the country of its best place/landmark
+        // hits (e.g. Eiffel Tower -> fr, Colosseum -> it, Via del Corso -> it, Lisbn -> pt, Toky -> jp) is
+        // always included in the country shards asked.
+        let mut world_hits: Option<Vec<Hit>> = None;
+        let mut world_ccs: Vec<usize> = Vec::new();
+        if let Some(w) = self.world.filter(|_| self.shards.len() > 1) {
+            self.asked[w].fetch_add(1, Relaxed);
+            let wh = search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo)).0;
+            let g = &self.shards[w];
+            for h in wh.iter().take(5) {
+                let e = g.ent(h.ent);
+                if e.adm == NONE {
+                    continue;
+                }
+                let Some(cc) = g.str(g.adm(e.adm).cc) else { continue };
+                if let Some(i) = self.shards.iter().position(|s| s.meta.cc == cc) {
+                    if Some(i) != self.world && !world_ccs.contains(&i) {
+                        world_ccs.push(i);
+                        if world_ccs.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            world_hits = Some(wh);
+        }
+        let (shards, guessed) = self.route(p, &world_ccs);
+        let (hits, mut asked) = self.ask(p, &shards, guessed, world_hits);
         if hits.is_empty() && p.typos && self.shards.len() > 1 {
             let fallback = self.fallback_shards(p);
             let retry: Vec<usize> = fallback
@@ -375,7 +414,7 @@ impl World {
                 .filter(|&i| !asked.contains(&i) || (guessed > 0 && Some(i) != self.world))
                 .collect();
             if !retry.is_empty() {
-                let (more, more_asked) = self.ask(p, &retry, 0);
+                let (more, more_asked) = self.ask(p, &retry, 0, None);
                 for i in more_asked {
                     if !asked.contains(&i) {
                         asked.push(i);
@@ -556,11 +595,15 @@ impl World {
         known.iter().take(6).map(|&(_, i)| i).collect()
     }
 
-    fn ask(&self, p: &Query, shards: &[usize], guessed: usize) -> (Vec<Hit>, Vec<usize>) {
-        let mut hits: Vec<Hit> = Vec::new();
+    fn ask(&self, p: &Query, shards: &[usize], guessed: usize, world_hits: Option<Vec<Hit>>) -> (Vec<Hit>, Vec<usize>) {
+        let world_done = world_hits.is_some();
+        let mut hits: Vec<Hit> = world_hits.unwrap_or_default();
         // (shards chosen for knowing the words as typed are asked for the words as typed)
         let plain = Query { typos: false, ..p.clone() };
         for &i in shards {
+            if Some(i) == self.world && world_done {
+                continue;
+            }
             let exact = guessed > 0 && Some(i) != self.world;
             self.asked[i].fetch_add(1, Relaxed);
             hits.extend(search::search_memo(&self.shards[i], i as u16, if exact { &plain } else { p }, Some(&self.memo)).0);
@@ -1228,6 +1271,82 @@ impl World {
         }
         true
     }
+}
+
+/// Recognises unambiguous country-specific postcode shapes so positionless queries route straight to the
+/// right country shard (NL `1012 AB`, GB `SW1A 1AA`, CA `K1A 0B1`, PL `00-001`, PT `1000-001`).
+fn postcode_country(q: &str) -> Option<&'static str> {
+    let s = q.trim();
+    if s.is_empty() || s.len() > 16 || !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    // PL: NN-NNN, PT: NNNN-NNN
+    if b.len() == 6 && b[2] == b'-' && b[..2].iter().all(u8::is_ascii_digit) && b[3..].iter().all(u8::is_ascii_digit) {
+        return Some("pl");
+    }
+    if b.len() == 8 && b[4] == b'-' && b[..4].iter().all(u8::is_ascii_digit) && b[5..].iter().all(u8::is_ascii_digit) {
+        return Some("pt");
+    }
+    // Strip at most one internal space for space-separated lettered postcodes (NL, CA, GB)
+    let mut compact = [0u8; 8];
+    let mut n = 0usize;
+    let mut spaces = 0usize;
+    for &c in b {
+        if c == b' ' {
+            spaces += 1;
+            if spaces > 1 {
+                return None;
+            }
+        } else if c.is_ascii_alphanumeric() {
+            if n >= compact.len() {
+                return None;
+            }
+            compact[n] = c.to_ascii_uppercase();
+            n += 1;
+        } else {
+            return None;
+        }
+    }
+    let c = &compact[..n];
+    // NL: 4 digits + 2 letters (e.g. 1012 AB)
+    if n == 6 && c[..4].iter().all(u8::is_ascii_digit) && c[4..6].iter().all(u8::is_ascii_alphabetic) {
+        return Some("nl");
+    }
+    // CA: A1A 1A1
+    if n == 6
+        && c[0].is_ascii_alphabetic()
+        && c[1].is_ascii_digit()
+        && c[2].is_ascii_alphabetic()
+        && c[3].is_ascii_digit()
+        && c[4].is_ascii_alphabetic()
+        && c[5].is_ascii_digit()
+    {
+        return Some("ca");
+    }
+    // GB: outcode (A9, A99, AA9, AA99, A9A, AA9A) + incode (9AA)
+    if (5..=7).contains(&n)
+        && c[n - 3].is_ascii_digit()
+        && c[n - 2].is_ascii_alphabetic()
+        && c[n - 1].is_ascii_alphabetic()
+        && c[0].is_ascii_alphabetic()
+    {
+        let out = &c[..n - 3];
+        let ok = match out.len() {
+            2 => out[0].is_ascii_alphabetic() && out[1].is_ascii_digit(),
+            3 => {
+                out[0].is_ascii_alphabetic()
+                    && ((out[1].is_ascii_alphabetic() && out[2].is_ascii_digit())
+                        || (out[1].is_ascii_digit() && out[2].is_ascii_alphanumeric()))
+            }
+            4 => out[0].is_ascii_alphabetic() && out[1].is_ascii_alphabetic() && out[2].is_ascii_digit() && out[3].is_ascii_alphanumeric(),
+            _ => false,
+        };
+        if ok {
+            return Some("gb");
+        }
+    }
+    None
 }
 
 /// Photon `type` / layer index in `ATYPE` for an entry (`e.rank`'s low 4 bits store `atype`, while
