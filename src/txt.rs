@@ -60,6 +60,11 @@ pub fn read(
     // parsed by the same record parser as every other row.
     let mut first = Vec::new();
     input.read_until(b'\n', &mut first)?;
+    // A UTF-8 BOM belongs to the file, not to the first column name. Drop it before parsing:
+    // after a quote it would make the quote an ordinary character (\uFEFF"name" stays "name").
+    if first.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        first.drain(..3);
+    }
     let delim = delimiter.unwrap_or_else(|| sniff(&first));
     let mut input = std::io::Cursor::new(first).chain(input);
 
@@ -220,8 +225,8 @@ fn each_record(input: &mut impl BufRead, delim: u8, mut each: impl FnMut(&[Strin
 /// The field separator a name stands for: `tab`, `comma`, `semicolon`, `pipe`, `space`, or one ASCII
 /// character. `None` when it is something else (the quote is never a separator: the parser reads it itself).
 pub fn separator(name: &str) -> Option<u8> {
-    let lower = name.to_ascii_lowercase();
-    let word = match lower.as_str() {
+    // Words are matched in any case.
+    let word = match name.to_ascii_lowercase().as_str() {
         "tab" | "\\t" => Some(b'\t'),
         "comma" => Some(b','),
         "semicolon" => Some(b';'),
@@ -230,8 +235,8 @@ pub fn separator(name: &str) -> Option<u8> {
         _ => None,
     };
     word.or_else(|| {
-        // One character as typed (a tab can also be passed literally).
-        let mut bytes = lower.bytes();
+        // One character as typed, case kept (a separator may be a letter): only words are case-insensitive.
+        let mut bytes = name.bytes();
         match (bytes.next(), bytes.next()) {
             (Some(c), None) if c.is_ascii() && !matches!(c, b'\n' | b'\r' | b'"') => Some(c),
             _ => None,
@@ -239,10 +244,10 @@ pub fn separator(name: &str) -> Option<u8> {
     })
 }
 
-/// A header name as it is looked up: trimmed, without BOM, lower case, spaces and dashes as underscores.
+/// A header name as it is looked up: trimmed, lower case, spaces and dashes as underscores.
 fn normalize(name: &str) -> String {
     let mut out = String::new();
-    for c in name.trim().trim_start_matches('\u{feff}').chars() {
+    for c in name.trim().chars() {
         match c {
             'A'..='Z' => out.push(c.to_ascii_lowercase()),
             ' ' | '-' | '.' => out.push('_'),
@@ -373,8 +378,8 @@ fn place(header: &HashMap<String, usize>, row: &[String], cc: &str) -> Result<Pl
         }
         _ => Kind::Poi,
     };
-    if kind == Kind::House && street.is_empty() {
-        // a house number with no street and no town to borrow one from
+    if kind == Kind::House && (street.is_empty() || housenumber.is_empty()) {
+        // A house needs a street and a number: without either the builder stores nothing.
         return Err(Skip::NoName);
     }
     let atype = if atype.is_empty() {
@@ -660,10 +665,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bom_before_a_quoted_header_is_dropped() {
+        // Excel writes a BOM in front of the first header, often quoted.
+        let input: &[u8] = b"\xef\xbb\xbf\"name\",\"lat\",\"lon\"\nKapelle,48.2,16.3\n";
+        let mut out = Vec::new();
+        let stats = read(Cursor::new(input), None, &HashMap::new(), "at", |p| out.push(p)).unwrap();
+        assert_eq!(stats.places, 1);
+        assert_eq!(out[0].names[0], "Kapelle");
+    }
+
+    #[test]
+    fn a_house_without_a_number_is_skipped() {
+        // Builder::add stores nothing for a named Kind::House, so it must not be counted as a place.
+        let (stats, _) = read_all("name,street,kind,lat,lon\nX,Hauptstrasse,house,48.2,16.3\n");
+        assert_eq!(stats, Stats { rows: 1, places: 0, no_coordinate: 0, no_name: 1, control: 0 });
+    }
+
+    #[test]
     fn separators_by_name_or_character() {
         assert_eq!(separator("tab"), Some(b'\t'));
         assert_eq!(separator("Comma"), Some(b','));
         assert_eq!(separator("|"), Some(b'|'));
+        // a single character keeps its case; only the words are case-insensitive
+        assert_eq!(separator("A"), Some(b'A'));
         assert_eq!(separator("\""), None);
         assert_eq!(separator(""), None);
         assert_eq!(separator("ab"), None);
