@@ -3,6 +3,8 @@
 //!   tachyon build --dump <photon dump .jsonl, or - for stdin> --out <dir> [--only at,de] [--world]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
 //!                 [--register-at <dir>] [--name-langs de,fr] [--threads 4] [--stamp <text>]
+//!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
+//!                 [--txt-separator tab] [--txt-mapping map.json] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
 //!                 [--warm at,de | --no-warm] [--queue-ms 250] [--answer-cache-mb 0]
 //!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--repeat 5] <words...>
@@ -17,7 +19,8 @@
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tachyon::build::{Builder, Kind, Place};
-use tachyon::{dump, format, load, osm, register_at, search, serve, text, world};
+use tachyon::{dump, format, load, osm, register_at, search, serve, text, txt, world};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -118,7 +121,91 @@ fn finish(b: Builder, out: &Path, stamp: &str) {
     }
 }
 
+/// Fails when the arguments name more than one data source: one build reads one of them.
+fn one_source(args: &[String]) {
+    let given: Vec<&str> = ["--dump", "--pbf", "--txt"].into_iter().filter(|f| args.iter().any(|a| a == f)).collect();
+    if given.len() > 1 {
+        eprintln!("{} cannot be combined: pass one of --dump, --pbf or --txt", given.join(" and "));
+        std::process::exit(2)
+    }
+}
+
+/// The country of the shard being built: `--cc`, in lower case, checked because it becomes part of a
+/// file name. `source` names the flag that needs it, for the error message.
+fn country_arg(args: &[String], source: &str) -> String {
+    let Some(cc) = arg(args, "--cc").map(|c| c.to_ascii_lowercase()) else {
+        eprintln!("{source} needs --cc <the country's ISO code>");
+        std::process::exit(2)
+    };
+    if !is_safe_cc(&cc) {
+        eprintln!("--cc must be 1..16 lowercase ASCII letters, digits or '_'");
+        std::process::exit(2)
+    }
+    cc
+}
+
+/// Reads the Austrian address register into the builder when `--register-at` is given; no other country
+/// has a register here.
+fn add_register(b: &mut Builder, dir: Option<&String>) {
+    let Some(dir) = dir.filter(|_| b.cc == "at") else { return };
+    match register_at::read(Path::new(dir), |s| b.add_register_street(s)) {
+        Ok(d) => {
+            b.sources.push(format!("Österreichisches Adressregister, BEV (CC BY 4.0), {d}"));
+            eprintln!("at: register of {d}: {} streets, {} house numbers", b.stats.register_streets, b.stats.register_numbers);
+        }
+        Err(e) => {
+            eprintln!("at: the register: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// The column mapping of `--txt-mapping`: a JSON object of header name to header name, for example
+/// `{"straße": "street"}`. It renames columns only; values in the table are never changed.
+fn txt_mapping(args: &[String]) -> HashMap<String, String> {
+    let Some(path) = arg(args, "--txt-mapping") else {
+        // arg() returns None both for an absent flag and for one at the end without a value
+        if flag(args, "--txt-mapping") {
+            eprintln!("--txt-mapping needs a value");
+            std::process::exit(2)
+        }
+        return HashMap::new();
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("--txt-mapping {path}: {e}");
+            std::process::exit(1)
+        }
+    };
+    let mapping: HashMap<String, String> = match serde_json::from_str(&text) {
+        Ok(map) => map,
+        Err(e) => {
+            eprintln!("--txt-mapping {path}: {e}");
+            std::process::exit(1)
+        }
+    };
+    // A target the reader does not know can never match a column: say so instead of doing nothing.
+    let mut targets: Vec<(&String, &String)> = mapping.iter().collect();
+    targets.sort_unstable();
+    for (from, to) in targets {
+        if !txt::is_column(to) {
+            eprintln!("--txt-mapping: {from:?} maps to {to:?}, which is not a known column");
+        }
+    }
+    mapping
+}
+
 fn build(args: &[String]) {
+    one_source(args);
+    // flags only the text lane reads: say so when another source is given
+    if arg(args, "--txt").is_none() {
+        for ignored in ["--txt-separator", "--txt-mapping"] {
+            if flag(args, ignored) {
+                eprintln!("{ignored} does not apply without --txt and is ignored");
+            }
+        }
+    }
     let out = PathBuf::from(arg(args, "--out").expect("--out <dir>"));
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
@@ -129,22 +216,12 @@ fn build(args: &[String]) {
     }
     let threads: usize = arg(args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
     if let Some(pbf) = arg(args, "--pbf") {
-        let Some(cc) = arg(args, "--cc").map(|c| c.to_ascii_lowercase()) else {
-            eprintln!("--pbf <extract.osm.pbf> needs --cc <the country's ISO code>");
-            std::process::exit(2)
-        };
-        if !is_safe_cc(&cc) {
-            eprintln!("--cc must be 1..16 lowercase ASCII letters, digits or '_'");
-            std::process::exit(2)
-        }
+        let cc = country_arg(args, "--pbf <extract.osm.pbf>");
         let t = Instant::now();
         let mut b = Builder::new(&cc, text::country_langs(&cc));
         b.sources.push("OpenStreetMap (ODbL), read from the raw extract".into());
         b.data_date = stamp.clone();
-        if let (true, Some(dir)) = (cc == "at", register_at.as_ref()) {
-            let d = register_at::read(Path::new(dir), |s| b.add_register_street(s)).expect("the register");
-            b.sources.push(format!("Österreichisches Adressregister, BEV (CC BY 4.0), {d}"));
-        }
+        add_register(&mut b, register_at.as_ref());
         let langs = dump::NAME_LANGS.get().cloned().unwrap_or_default();
         let st = osm::read(
             Path::new(&pbf),
@@ -170,6 +247,79 @@ fn build(args: &[String]) {
             st.nodes_kept,
             t.elapsed().as_secs_f64()
         );
+        finish(b, &out, &stamp);
+        prune_stale_parts(&out);
+        return;
+    }
+    if let Some(table) = arg(args, "--txt") {
+        let cc = country_arg(args, "--txt <file>");
+        // The text lane reads one file on one thread; these flags belong to other sources.
+        for ignored in ["--threads", "--only", "--world"] {
+            if flag(args, ignored) {
+                eprintln!("{ignored} does not apply to --txt and is ignored");
+            }
+        }
+        let separator = match arg(args, "--txt-separator") {
+            Some(v) => match txt::separator(&v) {
+                Some(s) => Some(s),
+                None => {
+                    eprintln!("--txt-separator: one ASCII character, or tab, comma, semicolon, pipe or space");
+                    std::process::exit(2)
+                }
+            },
+            // the flag at the end of the arguments has no value that arg() could return
+            None if flag(args, "--txt-separator") => {
+                eprintln!("--txt-separator needs a value");
+                std::process::exit(2)
+            }
+            None => None,
+        };
+        let mapping = txt_mapping(args);
+        let t = Instant::now();
+        let mut b = Builder::new(&cc, text::country_langs(&cc));
+        let label = if table == "-" { "stdin" } else { table.as_str() };
+        b.sources.push(format!("delimited text table {label} (the table's own licence)"));
+        b.data_date = stamp.clone();
+        add_register(&mut b, register_at.as_ref());
+        // An explicit separator wins; otherwise the extension picks tab for .tsv/.tab and the first line is sniffed.
+        let delimiter = separator.or_else(|| match Path::new(&table).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("tsv" | "tab") => Some(b'\t'),
+            _ => None,
+        });
+        let input: Box<dyn std::io::BufRead> = if table == "-" {
+            Box::new(std::io::stdin().lock())
+        } else {
+            match std::fs::File::open(&table) {
+                Ok(f) => Box::new(std::io::BufReader::with_capacity(1 << 20, f)),
+                Err(e) => {
+                    eprintln!("{cc}: {table}: {e}");
+                    std::process::exit(1)
+                }
+            }
+        };
+        let st = match txt::read(input, delimiter, &mapping, &cc, |p| b.add(&p)) {
+            Ok(st) => st,
+            Err(e) => {
+                // a malformed table is the user's data, not a bug: say what is wrong and stop
+                eprintln!("{cc}: {label}: {e}");
+                std::process::exit(1)
+            }
+        };
+        eprintln!(
+            "{cc}: {} rows, {} places, {} skipped: {} without a coordinate, {} without a name and street ({:.0} s)",
+            st.rows,
+            st.places,
+            st.skipped(),
+            st.no_coordinate,
+            st.no_name,
+            t.elapsed().as_secs_f64()
+        );
+        if st.control > 0 {
+            eprintln!(
+                "{cc}: {} rows hold control characters (kept as data: check line endings and the encoding of the source)",
+                st.control
+            );
+        }
         finish(b, &out, &stamp);
         prune_stale_parts(&out);
         return;
@@ -215,21 +365,7 @@ fn build(args: &[String]) {
                 if let Some(c) = countries.get(&p.cc) {
                     b.countries.insert(p.cc.clone(), c.clone());
                 }
-                if let (true, Some(dir)) = (p.cc == "at", register_at.as_ref()) {
-                    match register_at::read(Path::new(dir), |s| b.add_register_street(s)) {
-                        Ok(d) => {
-                            b.sources.push(format!("Österreichisches Adressregister, BEV (CC BY 4.0), {d}"));
-                            eprintln!(
-                                "at: register of {d}: {} streets, {} house numbers",
-                                b.stats.register_streets, b.stats.register_numbers
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("at: the register: {e}");
-                            std::process::exit(1)
-                        }
-                    }
-                }
+                add_register(&mut b, register_at.as_ref());
                 cur = Some(b);
             }
             if p.cc == "at" && p.city == "Wien" {

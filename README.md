@@ -102,6 +102,9 @@ cargo install --git https://github.com/marselnenaj/tachyon
 curl -LO https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst
 zstd -dc photon-dump-austria-1.0-latest.jsonl.zst | tachyon build --dump - --out shards
 
+# Or build a shard from your own CSV/TSV table (header row, lat/lon columns)
+tachyon build --txt addresses.csv --cc at --out shards
+
 # Query from the CLI
 tachyon query --data shards --at 16.37,48.21 Mariahilfer Str 120
 ```
@@ -184,7 +187,7 @@ Point any existing Photon client at Tachyon without changing request or response
 
 | Command | Purpose |
 | --- | --- |
-| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`), and optional `--register-at`. |
+| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--register-at`. |
 | `tachyon serve` | Run the HTTP server with automatic 30-second hot-swap detection on `--data`. |
 | `tachyon query` | Run one forward query from the terminal (`--data`, `--at lon,lat`, `--zoom`, `--limit`, `--json`). |
 | `tachyon reverse` | Run one reverse lookup from the terminal (`--data`, `--at lon,lat`). |

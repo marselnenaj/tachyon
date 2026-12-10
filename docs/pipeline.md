@@ -1,6 +1,6 @@
 # Data sources & build pipeline
 
-Tachyon compiles one read-only `.idx` shard per country (plus an optional `world.idx` for globally known places). You can feed the builder from three sources, alone or combined.
+Tachyon compiles one read-only `.idx` shard per country (plus an optional `world.idx` for globally known places). The builder reads OpenStreetMap from a Photon dump or a raw extract (optionally plus the Austrian address register), or a CSV/TSV table of your own (optionally plus that register).
 
 ## Choosing a data source
 
@@ -9,6 +9,7 @@ Tachyon compiles one read-only `.idx` shard per country (plus an optional `world
 | **Photon JSON dump** (`--dump`) | Planet or country builds with Wikipedia importance | Planet: ~22 min, <= 5.6 GB RAM | Best (includes Nominatim address hierarchy + Wikipedia importance) | Weekly GraphHopper dump |
 | **Raw `.osm.pbf`** (`--pbf`) | Independent builds straight from OSM extracts | Country: seconds to minutes | Good (tag-based importance; no Wikipedia link counts) | Geofabrik or OSM planet `.pbf` |
 | **Address register** (`--register-at`) | Maximum house-number completeness (Austria) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open BEV CSV download (CC BY 4.0) |
+| **CSV/TSV table** (`--txt`) | Your own place or address table, or any register already exported as delimited text | 1M rows: ~4 s, ~0.5 GB RAM (release) | As good as the table (importance from a column) | None |
 
 ## OpenStreetMap through a Photon dump
 
@@ -67,6 +68,43 @@ has "16").
 OpenAddresses is a collection, and every source in it has its own licence. Some are public domain, some need
 attribution, some forbid redistribution or commercial use. Tachyon will only read sources whose licence allows
 a derived database to be shared, and will write each source and its attribution into the shard's metadata.
+
+## CSV, TSV and other delimited text
+
+```sh
+# comma, tab or semicolon: the extension picks tab for .tsv/.tab, otherwise the first line is sniffed
+tachyon build --txt addresses.csv --cc at --out shards
+tachyon build --txt places.tsv --cc de --out shards
+tachyon build --txt export.psv --txt-separator pipe --cc at --out shards
+tachyon build --txt german.csv --txt-mapping map.json --cc at --out shards
+# stdin, also compressed
+cat places.csv | tachyon build --txt - --cc at --out shards
+zstd -dc places.csv.zst | tachyon build --txt - --cc at --out shards
+```
+
+`--txt -` reads stdin. The first row is the header and names the columns, so a table can carry more than
+tachyon reads. The country of the shard is `--cc`; like a raw extract, a table builds one country at a time,
+and `--txt` is not combined with `--dump` or `--pbf`. `--register-at` may be added for Austria. A row becomes:
+
+- an **address** (house number on a street) when it has `street` and `housenumber`; with a `name` it is also a named object,
+- a **street** when `type` is `street` (or a `kind` column says so),
+- a **place** or **POI** otherwise, by `type`/`kind`.
+
+`--txt-separator` forces the field separator (`tab`, `comma`, `semicolon`, `pipe`, `space` or one character)
+instead of the extension or the first line. `--txt-mapping map.json` renames header columns before they are
+read: a JSON object of old name to new name, `{"straße": "street", "plz": "postcode"}`. It renames columns
+only - values in the table, such as a street actually named "Straße", are never changed.
+Known columns (case does not matter, `-` and space become `_`; unknown columns are ignored):
+`name`, `name_en`, `name_de`, `name_fr`, `name_it`, `street`, `housenumber`, `postcode`, `city`, `district`,
+`county`, `state`, `locality`, `lat`, `lon`, `importance`, `kind` (`place`, `street`, `poi`, `house`), `type`
+(Photon's address type: `house`, `street`, `city`, `district`, `locality`, `county`, `state`, `country`) and
+`key`/`value` (an OSM tag that improves ranking and class). Rows without a usable `lat`/`lon`, or with nothing
+to index (no name and no house number), are counted as skipped, and the summary names each reason. A table
+whose header has no coordinate column at all is refused with an error that names the accepted columns. The
+table's licence stays yours: name it where you show results.
+
+The table must be UTF-8. Another encoding is reported as an error with its line; convert it first, for
+example `iconv -f latin1 -t utf-8 in.csv > out.csv`. Line endings may be LF or CRLF.
 
 ## Licences of what you build
 
