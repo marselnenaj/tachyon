@@ -421,17 +421,27 @@ fn build(args: &[String]) {
     let input: Box<dyn std::io::Read + Send> = if multi {
         Box::new(std::io::empty())
     } else {
-        let stream: Box<dyn std::io::Read + Send> = match file {
+        let mut stream: Box<dyn std::io::Read + Send> = match file {
             None => {
                 grow_stdin_pipe();
                 Box::new(std::io::stdin())
             }
             Some(f) => Box::new(f),
         };
-        // zstd or plain text, told by the first bytes
-        let mut stream = std::io::BufReader::with_capacity(1 << 20, stream);
-        let zstd = std::io::BufRead::fill_buf(&mut stream).is_ok_and(dump::is_zstd);
-        if zstd {
+        // zstd or plain text, told by the first four bytes (loop so short pipe reads never miss the magic)
+        let mut head = [0u8; 4];
+        let mut n = 0usize;
+        while n < 4 {
+            match std::io::Read::read(&mut stream, &mut head[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("the dump: {e}"),
+            }
+        }
+        let chained = std::io::Read::chain(std::io::Cursor::new(head[..n].to_vec()), stream);
+        let stream = std::io::BufReader::with_capacity(1 << 20, chained);
+        if dump::is_zstd(&head[..n]) {
             Box::new(zstd::stream::read::Decoder::with_buffer(stream).expect("the dump's zstd"))
         } else {
             Box::new(stream)

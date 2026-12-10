@@ -621,9 +621,10 @@ impl World {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         // an entry of the world shard is also in its country's shard: once
         let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
-        // (OpenStreetMap type and id, shard, name's string number, point): names are compared by number within a
-        // shard (each string is there once) and as text only between shards, and only when the points are near
-        let mut seen: Vec<(u8, u64, u16, u32, i32, i32, u32)> = Vec::new();
+        // (OpenStreetMap type and id, shard, name's string number, point, street town, kind): names are compared
+        // by number within a shard (each string is there once) and as text only between shards, and only when the
+        // points are near and share the same feature kind (so a street never suppresses a nearby same-named locality)
+        let mut seen: Vec<(u8, u64, u16, u32, i32, i32, u32, u8)> = Vec::new();
         // (shard, street's name, number, point): the same address from two sources, or from two pieces of one
         // street, once
         let mut seen_num: Vec<(u16, u32, String, i32, i32)> = Vec::new();
@@ -641,7 +642,7 @@ impl World {
             }
             // (a street's town)
             let town = if e.kind == 1 && e.adm != NONE { s.adm(e.adm).city } else { NONE };
-            let same = |k: &(u8, u64, u16, u32, i32, i32, u32), a: &mut String, b: &mut String| {
+            let same = |k: &(u8, u64, u16, u32, i32, i32, u32, u8), a: &mut String, b: &mut String| {
                 if e.osm_id != 0 && k.0 == e.osm_type && k.1 == e.osm_id && h.num == NONE {
                     return true;
                 }
@@ -652,6 +653,9 @@ impl World {
                 // apart (the best piece first)
                 if e.kind == 1 && k.2 == h.shard && k.3 == e.name && k.6 != NONE && k.6 == town {
                     return true;
+                }
+                if k.7 != e.kind {
+                    return false;
                 }
                 if search::metres(k.4 as f64 / UNIT, k.5 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) >= 400.0 {
                     return false;
@@ -665,7 +669,7 @@ impl World {
                 continue;
             }
             if h.num == NONE {
-                seen.push((e.osm_type, e.osm_id, h.shard, e.name, h.x, h.y, town));
+                seen.push((e.osm_type, e.osm_id, h.shard, e.name, h.x, h.y, town, e.kind));
             }
             out.push(h);
             if out.len() >= p.limit {

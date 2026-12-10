@@ -1736,3 +1736,87 @@ fn builds_from_a_named_pipe_like_from_a_file() {
     assert!(from_pipe == build(&file, "file"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dedup_keeps_nearby_street_and_locality_with_same_name() {
+    // issue #30: a street ("Len", highway=residential) and a locality ("Len", place=locality) 152 m apart
+    // are distinct feature kinds and must both remain in unfiltered results while same-kind duplicates collapse.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-dedup-kind", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("ch", text::country_langs("ch"));
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Len".into()],
+        city: "Arosa".into(),
+        cc: "ch".into(),
+        lon: 9.72093,
+        lat: 46.82396,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 1001,
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "locality".into(),
+        names: vec!["Len".into()],
+        city: "Arosa".into(),
+        cc: "ch".into(),
+        lon: 9.72271,
+        lat: 46.82333,
+        importance: 0.08,
+        osm_type: b'N',
+        osm_id: 7471421788,
+        atype: "locality".into(),
+        ..Default::default()
+    });
+    // Same-kind duplicate within 400 m (second station platform) must still collapse
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "railway".into(),
+        value: "station".into(),
+        names: vec!["Len".into()],
+        city: "Arosa".into(),
+        cc: "ch".into(),
+        lon: 9.72100,
+        lat: 46.82400,
+        importance: 0.12,
+        osm_type: b'N',
+        osm_id: 2001,
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "railway".into(),
+        value: "platform".into(),
+        names: vec!["Len".into()],
+        city: "Arosa".into(),
+        cc: "ch".into(),
+        lon: 9.72105,
+        lat: 46.82402,
+        importance: 0.05,
+        osm_type: b'N',
+        osm_id: 2002,
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b.finish(&dir.join("ch.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let hits = w.search(&Query { q: "Len".into(), limit: 10, typos: true, ..Default::default() });
+    let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+    let feats = j["features"].as_array().unwrap();
+    let ids: Vec<u64> = feats.iter().filter_map(|f| f["properties"]["osm_id"].as_u64()).collect();
+    assert!(ids.contains(&1001), "street must be present: {ids:?}");
+    assert!(ids.contains(&7471421788), "locality must not be suppressed by street: {ids:?}");
+    assert!(ids.contains(&2001), "station POI must be present: {ids:?}");
+    assert!(!ids.contains(&2002), "same-kind nearby platform duplicate must still collapse: {ids:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

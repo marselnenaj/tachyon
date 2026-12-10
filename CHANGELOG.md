@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.15 (2026-12-10)
+
+Morsel-driven parallel `build --dump` pipeline (~2.3x to ~4x faster dump builds with byte-identical shards and built-in zstd/pzstd decompression) and kind-aware result deduplication so a street no longer suppresses a nearby same-named locality or station. Thanks to @weiserhase (Jan Keller, PR #31) and @heldchen (Thomas, #30).
+
+### Performance and fixes
+- **Morsel-driven parallel dump builder (PR #31):** One-pass JSON line parsing without `#[serde(untagged)]` buffering, batch-local string/key/adm/class numbering on reader threads merged in deterministic dump order, parallel per-country shard builders and section writers, 4 MB block reads with 1 MB Linux stdin pipe sizing, and native `.zst` / multi-frame `pzstd` decompression directly inside `tachyon build --dump <file.zst>` with bounded 64 MB frame and line limits. Produces 100 % byte-identical `.idx` shards (`sha256` verified on Greece and all 220 planet shards).
+- **Short pipe read handling for zstd magic detection:** `src/main.rs` now reads up to 4 initial bytes in a loop before checking `dump::is_zstd`, so compressed pipes delivering fewer than 4 bytes on the first `read()` are never misclassified as plain text.
+- **Kind-aware forward-search deduplication (#30):** Both per-shard deduplication (`src/search.rs`) and cross-shard merge (`src/world.rs`) now include `e.kind` in the 400 m same-name collapse check while still deduplicating identical `(osm_type, osm_id)` records across shards and same-kind duplicates (such as two pieces of one street or a station and its platform). Fixes `q=Len&limit=50` where the residential street `Len` previously suppressed the `place=locality` `Len` (Arosa, node `7471421788`) 152 m away. Works immediately on existing `v3` shards without rebuilding.
+- **Prebuilt GHCR shards workflow:** Updated `.github/workflows/shards.yml` to pass `.jsonl.zst` dumps directly to `tachyon build --dump` instead of piping through external `zstd -dc`.
+
+### Before vs after (`v0.1.14` vs `v0.1.15`, release build)
+
+Measured on the same machine:
+
+| Metric | `v0.1.14` | `v0.1.15` | Delta |
+| --- | ---: | ---: | ---: |
+| **Greece dump build (`dump-gr`, 642,913 objects)** | 5.23 s | **2.24 s** (byte-identical `sha256`) | **2.33x faster** |
+| **Planet dump build (PR #31, 220 shards, `--threads 30`)** | 1,679 s | **430 s** (all 220 shards byte-identical) | **3.90x faster** |
+| **CH `q=Len&limit=50` (#30, existing `ch.idx`)** | `place=locality` `Len` (`7471421788`) suppressed | **present at rank #3** (street #1, locality #3) | **Fixed (#30)** |
+| **AT sealed drawn accuracy** (`at-drawn-20261208`, 5,216 queries) | 4,959 / 5,216 (MRR 0.9593) | **4,959 / 5,216 (MRR 0.9593)** | **+0.000 (0 regressions)** |
+
 ## 0.1.14 (2026-12-10)
 
 Locality-qualified postcode search (`9490 Vaduz`, `8001 Zürich`, `8200 Schaffhausen`), country-shaped postcode routing (`1012 AB`, `SW1A 1AA`, `K1A 0B1`, `00-001`, `1000-001`), world-shard landmark routing and translated-name full-exact scoring for POIs, typo/prefix coverage on alternate names (`Lisbn` -> Lisbon), and calibrated category-in-town scoring (+7 net on AT sealed drawn and +14 net on DE sealed view). Thanks to @heldchen (Thomas, #28) and @kamenxrider (#29).

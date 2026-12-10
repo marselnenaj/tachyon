@@ -127,34 +127,34 @@ jobs:
             echo "Downloading Austria extract..."
             download_resumable "$AT_URL" at.jsonl.zst
             if [ -n "$BEV_DIR" ]; then
-              zstd -dc at.jsonl.zst | tachyon build --dump - --only at --register-at "$BEV_DIR" --out shards
+              tachyon build --dump at.jsonl.zst --only at --register-at "$BEV_DIR" --out shards
             else
-              zstd -dc at.jsonl.zst | tachyon build --dump - --only at --out shards
+              tachyon build --dump at.jsonl.zst --only at --out shards
             fi
             rm -f at.jsonl.zst
           elif [ -n "$COUNTRIES" ]; then
             echo "Downloading planet dump for countries: $COUNTRIES..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
-            zstd -dc planet.jsonl.zst | tachyon build --dump - --only "$COUNTRIES" --out shards
+            tachyon build --dump planet.jsonl.zst --only "$COUNTRIES" --out shards
             rm -f planet.jsonl.zst
             if [ "$WANTS_AT" = "1" ] && [ -n "$BEV_DIR" ]; then
               echo "Rebuilding at.idx with Austrian BEV register..."
               rm -f shards/at.idx shards/at.*.idx
               download_resumable "$AT_URL" at.jsonl.zst
-              zstd -dc at.jsonl.zst | tachyon build --dump - --only at --register-at "$BEV_DIR" --out shards
+              tachyon build --dump at.jsonl.zst --only at --register-at "$BEV_DIR" --out shards
               rm -f at.jsonl.zst
             fi
           else
             echo "Downloading full planet dump..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
             echo "Building full planet shards + world.idx..."
-            zstd -dc planet.jsonl.zst | tachyon build --dump - --out shards --world
+            tachyon build --dump planet.jsonl.zst --out shards --world
             rm -f planet.jsonl.zst
             if [ -n "$BEV_DIR" ]; then
               echo "Rebuilding at.idx with Austrian BEV register..."
               rm -f shards/at.idx shards/at.*.idx
               download_resumable "$AT_URL" at.jsonl.zst
-              zstd -dc at.jsonl.zst | tachyon build --dump - --only at --register-at "$BEV_DIR" --out shards
+              tachyon build --dump at.jsonl.zst --only at --register-at "$BEV_DIR" --out shards
               rm -f at.jsonl.zst
             fi
           fi

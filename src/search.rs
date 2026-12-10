@@ -177,7 +177,7 @@ struct Scratch {
     set: IdSet,
     cands: Vec<u32>,
     near: Vec<u32>,
-    hits: Vec<(Hit, u32)>,
+    hits: Vec<(Hit, u32, u8)>,
     postcodes: PostcodeMap,
     class_ok: Vec<u8>,
 }
@@ -1637,7 +1637,7 @@ fn run(
                 score += 3.0 + 3.0 / (1.0 + km as f32 / scale);
             }
         }
-        hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, e.name));
+        hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, e.name, e.kind));
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {
@@ -1656,15 +1656,16 @@ fn run(
         );
     }
     hits.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
-    // the same thing twice (a station's building and its platform, two pieces of one street): once
+    // the same thing twice (a station's building and its platform, two pieces of one street, a town node and
+    // its boundary): once; distinct feature kinds sharing a name nearby (e.g. a street and a locality) stay separate
     let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
-    let mut kept: Vec<(u32, u32, i32, i32)> = Vec::new();
-    for &(h, name) in hits.iter() {
-        let near_hit = |k: &(u32, u32, i32, i32)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
-        if kept.iter().any(|k| k.0 == name && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
+    let mut kept: Vec<(u32, u32, i32, i32, u8)> = Vec::new();
+    for &(h, name, kind) in hits.iter() {
+        let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
+        if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
             continue;
         }
-        kept.push((name, h.num, h.x, h.y));
+        kept.push((name, h.num, h.x, h.y, kind));
         out.push(h);
         if out.len() >= p.limit {
             break;
