@@ -411,19 +411,31 @@ fn build(args: &[String]) {
         std::process::exit(2)
     });
     let file = (dump != "-").then(|| std::fs::File::open(&dump).expect("the dump"));
-    // (read-only, and the file is not changed while the build runs)
-    let frames = file.as_ref().map(|f| unsafe { memmap2::Mmap::map(f) }.expect("mapping the dump"));
+    // Only a regular file is mapped (read-only, and not changed while the build runs); a named pipe or a
+    // process substitution is read as a stream, like stdin.
+    let frames = file
+        .as_ref()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+        .and_then(|f| unsafe { memmap2::Mmap::map(f) }.ok());
     let multi = frames.as_ref().is_some_and(|m| dump::is_multi_frame(m));
-    let input: Box<dyn std::io::Read + Send> = match file {
-        None => {
-            grow_stdin_pipe();
-            Box::new(std::io::stdin())
+    let input: Box<dyn std::io::Read + Send> = if multi {
+        Box::new(std::io::empty())
+    } else {
+        let stream: Box<dyn std::io::Read + Send> = match file {
+            None => {
+                grow_stdin_pipe();
+                Box::new(std::io::stdin())
+            }
+            Some(f) => Box::new(f),
+        };
+        // zstd or plain text, told by the first bytes
+        let mut stream = std::io::BufReader::with_capacity(1 << 20, stream);
+        let zstd = std::io::BufRead::fill_buf(&mut stream).is_ok_and(dump::is_zstd);
+        if zstd {
+            Box::new(zstd::stream::read::Decoder::with_buffer(stream).expect("the dump's zstd"))
+        } else {
+            Box::new(stream)
         }
-        Some(_) if multi => Box::new(std::io::empty()),
-        Some(f) if frames.as_ref().is_some_and(|m| dump::is_zstd(m)) => {
-            Box::new(zstd::stream::read::Decoder::new(f).expect("the dump's zstd"))
-        }
-        Some(f) => Box::new(f),
     };
     let t = Instant::now();
     // one builder thread per shard, so a country finishes while the next is read

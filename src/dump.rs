@@ -868,6 +868,9 @@ fn run<T: Send>(
             });
         }
         drop(to_main);
+        // (only the reading threads hold the queue: once they have all stopped, the reader's send fails instead of
+        // waiting for room forever)
+        drop(parse_rx);
         let mut waiting: BTreeMap<u64, Done<T>> = BTreeMap::new();
         let (mut next, mut lines, mut bad) = (0u64, 0u64, 0u64);
         // the start of a line that a frame cut
