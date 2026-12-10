@@ -1622,3 +1622,117 @@ fn a_line_without_end_across_frames_is_an_error() {
     let err = dump::read_frames(&frames_of(&parts), 3, |evs| evs, |_| {}).unwrap_err();
     assert!(err.to_string().contains("longer than 64 MB"), "{err}");
 }
+
+#[test]
+fn a_failed_frame_ends_the_build_even_with_one_reading_thread() {
+    // the bad frame first, then enough frames to fill the queue behind it
+    let mut parts = vec![vec![b'x'; 65 << 20]];
+    parts.extend((0..40).map(|_| DUMP.as_bytes().to_vec()));
+    let z = frames_of(&parts);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(dump::read_frames(&z, 1, |evs| evs, |_| {}).map(|_| ()));
+    });
+    let res = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the build hung");
+    assert!(res.unwrap_err().to_string().contains("more than 64 MB"));
+}
+
+/// Numbering on the reading threads (`number_batch`, then `add_local`) builds the same shard, byte for byte, as
+/// adding the places one at a time, wherever the batches are cut.
+#[test]
+fn numbering_in_batches_builds_the_same_shard_as_adding_places() {
+    use tachyon::build::{number_batch, Kind, Place, RegisterStreet};
+    let mut places: Vec<Place> = Vec::new();
+    dump::read(DUMP.as_bytes(), 1, |ev| {
+        if let dump::Event::Place(p) = ev {
+            if p.cc == "at" {
+                places.push(p);
+            }
+        }
+    })
+    .unwrap();
+    // translated town names to vote on (one dissenting), a street that is not a highway (numbered by the builder,
+    // not in the batch) and a house on it
+    for (i, p) in places.iter_mut().enumerate() {
+        if p.city == "Wien" {
+            p.adm_langs.push((0, 0, if i == 3 { "Viena".into() } else { "Vienna".into() }));
+        }
+    }
+    let at = |p: &mut Place| {
+        p.cc = "at".into();
+        p.city = "Wien".into();
+        p.state = "Wien".into();
+        p.district = "Leopoldstadt".into();
+        p.postcode = "1020".into();
+        (p.lon, p.lat) = (16.3910, 48.2190);
+    };
+    let mut platform = Place { kind: Kind::Street, key: "railway".into(), value: "platform".into(), names: vec!["Bahnsteig 1".into()], ..Default::default() };
+    at(&mut platform);
+    let mut house = Place { kind: Kind::House, key: "place".into(), value: "house".into(), street: "Bahnsteig 1".into(), housenumber: "2".into(), ..Default::default() };
+    at(&mut house);
+    places.insert(4, platform);
+    places.insert(6, house);
+    let register = || RegisterStreet {
+        names: vec!["Mariahilfer Straße".into()],
+        postcode: "1060".into(),
+        city: "Wien".into(),
+        district: "Mariahilf".into(),
+        cc: "at".into(),
+        numbers: vec![("120".into(), 16.3401, 48.1961), ("1".into(), 16.3500, 48.2000)],
+    };
+    let langs = text::country_langs("at");
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-batches", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard = |name: &str, fill: &dyn Fn(&mut Builder)| -> Vec<u8> {
+        let mut b = Builder::new("at", langs);
+        b.add_register_street(register());
+        fill(&mut b);
+        let file = dir.join(format!("{name}.idx"));
+        b.finish(&file, "test").unwrap();
+        std::fs::read(&file).unwrap()
+    };
+    let one_by_one = shard("one", &|b| places.iter().for_each(|p| b.add(p)));
+    for size in [1, 2, 3, 7, places.len()] {
+        let batched = shard(&format!("batch{size}"), &|b| {
+            for chunk in places.chunks(size) {
+                b.add_local(&mut number_batch(langs, chunk.to_vec()));
+            }
+        });
+        assert!(batched == one_by_one, "batches of {size} build another shard");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--dump` on a named pipe is read as a stream (it cannot be mapped), zstd included.
+#[cfg(unix)]
+#[test]
+fn builds_from_a_named_pipe_like_from_a_file() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-fifo", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let z = zstd::encode_all(DUMP.as_bytes(), 3).unwrap();
+    let file = dir.join("dump.jsonl.zst");
+    std::fs::write(&file, &z).unwrap();
+    let fifo = dir.join("dump.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let writer = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || std::fs::write(fifo, z).unwrap())
+    };
+    let build = |input: &std::path::Path, out: &str| {
+        let st = std::process::Command::new(env!("CARGO_BIN_EXE_tachyon"))
+            .args(["build", "--dump"])
+            .arg(input)
+            .args(["--out"])
+            .arg(dir.join(out))
+            .args(["--threads", "2", "--stamp", "2026-01-01"])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        std::fs::read(dir.join(out).join("at.idx")).unwrap()
+    };
+    let from_pipe = build(&fifo, "pipe");
+    writer.join().unwrap();
+    assert!(from_pipe == build(&file, "file"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
