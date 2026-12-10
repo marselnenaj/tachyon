@@ -91,15 +91,21 @@ struct Worker<T> {
 impl<T: Send + 'static> Worker<T> {
     fn start(mut b: Builder, then: impl FnOnce(Builder) -> T + Send + 'static) -> Worker<T> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Place>>(16);
+        // frees batches off the builder thread
+        let (bin, bin_rx) = std::sync::mpsc::sync_channel::<Vec<Place>>(16);
+        std::thread::Builder::new()
+            .name(format!("free {}", b.cc))
+            .spawn(move || bin_rx.into_iter().for_each(drop))
+            .expect("a thread to free places");
         let handle = std::thread::Builder::new()
             .name(format!("build {}", b.cc))
             .stack_size(8 << 20)
             .spawn(move || {
-                for batch in rx {
-                    for p in &batch {
-                        b.add(p);
-                    }
+                for mut batch in rx {
+                    b.add_batch(&mut batch);
+                    let _ = bin.send(batch);
                 }
+                drop(bin);
                 then(b)
             })
             .expect("a builder thread");
