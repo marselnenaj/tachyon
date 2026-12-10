@@ -190,12 +190,9 @@ pub struct Builder {
     pub data_date: String,
     pub countries: BTreeMap<String, BTreeMap<String, String>>,
     pub stats: Stats,
-    strs: Interner,
-    keys: Interner,
-    classes: Vec<(u32, u32)>,
-    class_at: FxMap<(u32, u32), u32>,
-    adms: Vec<[u32; 6]>,
-    adm_at: FxMap<[u32; 6], u32>,
+    /// texts, keys, place tuples and classes, numbered in the order places come in
+    n: Numbers,
+    /// how many places each tuple has (to weigh the vote below)
     adm_seen: Vec<u32>,
     /// consensus tally per (adm, field, lang): (votes matching local name, candidate alt str_id, alt Boyer-Moore count)
     adm_lang_votes: HashMap<(u32, u8, u8), (u32, u32, u32)>,
@@ -204,10 +201,6 @@ pub struct Builder {
     merging: Option<(std::sync::mpsc::SyncSender<Vec<Rec>>, std::thread::JoinHandle<Merge>)>,
     /// records sent to the merging thread
     queued: u64,
-    /// The previous place's tuple, postcode and (street, key): usually the next one's too.
-    last_adm: Option<u32>,
-    last_postcode: u32,
-    last_street: Option<(u32, u32)>,
 }
 
 /// The second half of `add`: entries, houses and street merging. Works on numbers only, so it can run on its own
@@ -402,72 +395,41 @@ pub fn street_key_text(name: &str, langs: u32) -> String {
     text::words(name, langs).join(" ")
 }
 
-impl Builder {
-    pub fn new(cc: &str, langs: u32) -> Builder {
-        Builder {
-            cc: cc.to_string(),
+/// Texts, street keys, place tuples and classes, each numbered in the order it is first seen. The builder has one;
+/// a reading thread numbers a batch with one of its own (`number_batch`), and the builder takes that batch's numbers
+/// over in the same order (`add_local`), so the shard is the same as when every place is numbered here.
+struct Numbers {
+    langs: u32,
+    strs: Interner,
+    keys: Interner,
+    classes: Vec<(u32, u32)>,
+    class_at: FxMap<(u32, u32), u32>,
+    adms: Vec<[u32; 6]>,
+    adm_at: FxMap<[u32; 6], u32>,
+    /// The previous place's tuple, postcode and (street, key): usually the next one's too.
+    last_adm: Option<u32>,
+    last_postcode: u32,
+    last_street: Option<(u32, u32)>,
+}
+
+impl Numbers {
+    fn new(langs: u32) -> Numbers {
+        Numbers {
             langs,
-            sources: Vec::new(),
-            data_date: String::new(),
-            countries: BTreeMap::new(),
-            stats: Stats::default(),
             strs: Interner::new(),
             keys: Interner::new(),
             classes: Vec::new(),
             class_at: FxMap::default(),
             adms: Vec::new(),
             adm_at: FxMap::default(),
-            adm_seen: Vec::new(),
-            adm_lang_votes: HashMap::new(),
-            m: Merge::default(),
-            merging: None,
-            queued: 0,
             last_adm: None,
             last_postcode: 0,
             last_street: None,
         }
     }
-    pub fn is_empty(&self) -> bool {
-        self.m.drafts.is_empty() && self.m.houses.is_empty() && self.queued == 0
-    }
-    /// Joins the merging thread.
-    fn settle(&mut self) {
-        if let Some((tx, h)) = self.merging.take() {
-            drop(tx);
-            let mut m = h.join().expect("the merging thread");
-            let s = std::mem::take(&mut m.stats);
-            self.stats.houses_seen += s.houses_seen;
-            self.stats.street_pieces_joined += s.street_pieces_joined;
-            self.stats.streets += s.streets;
-            self.stats.places += s.places;
-            self.stats.pois += s.pois;
-            self.m = m;
-        }
-    }
-    /// Sends records to the merging thread, starting it if needed.
-    fn queue(&mut self, recs: Vec<Rec>) {
-        if recs.is_empty() {
-            return;
-        }
-        if self.merging.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(4);
-            let mut m = std::mem::take(&mut self.m);
-            let h = std::thread::Builder::new()
-                .name(format!("merge {}", self.cc))
-                .spawn(move || {
-                    for batch in rx {
-                        for r in batch {
-                            m.apply(r);
-                        }
-                    }
-                    m
-                })
-                .expect("a merging thread");
-            self.merging = Some((tx, h));
-        }
-        self.queued += recs.len() as u64;
-        let (tx, _) = self.merging.as_ref().unwrap();
-        tx.send(recs).expect("the merging thread stopped");
+    /// How many of each there are: what a place numbered so far has added.
+    fn marks(&self) -> [u32; 4] {
+        [self.strs.list.len() as u32, self.keys.list.len() as u32, self.adms.len() as u32, self.classes.len() as u32]
     }
     fn class(&mut self, key: &str, value: &str) -> u32 {
         let k = (self.strs.id(key), self.strs.id(value));
@@ -487,7 +449,6 @@ impl Builder {
             return a;
         }
         self.adms.push(k);
-        self.adm_seen.push(0);
         self.adm_at.insert(k, self.adms.len() as u32 - 1);
         self.adms.len() as u32 - 1
     }
@@ -503,58 +464,6 @@ impl Builder {
         }
     }
 
-    pub fn add_register_street(&mut self, s: RegisterStreet) {
-        if s.names.is_empty() || s.numbers.is_empty() {
-            return;
-        }
-        self.settle();
-        let key = self.street_key(&s.names[0]);
-        let adm = self.adm(&s.city, &s.district, "", "", &s.cc, "");
-        let postcode = self.strs.id(&s.postcode);
-        let class = self.class("highway", "residential");
-        let names = s.names.iter().map(|n| self.strs.id(n)).collect();
-        let mut nums = Vec::with_capacity(s.numbers.len());
-        let (mut x, mut y) = (0, 0);
-        for (h, lon, lat) in &s.numbers {
-            (x, y) = (e7(*lon), e7(*lat));
-            if !h.is_empty() {
-                nums.push((self.strs.id(h), x, y, 0));
-            }
-        }
-        self.stats.register_streets += 1;
-        self.stats.register_numbers += nums.len() as u64;
-        // (a street's weight before the map's importance joins it: how many houses it has)
-        let imp = 0.05 + 0.01 * (s.numbers.len() as f32).ln_1p().min(5.0);
-        let (ext, px, py) = spread(s.numbers.iter().map(|n| (e7(n.1), e7(n.2)))).unwrap_or(([0; 4], x, y));
-        let id = self.m.drafts.len() as u32;
-        self.m.drafts.push(Draft {
-            kind: Kind::Street as u8,
-            rank: 1,
-            osm_type: 0,
-            from_houses: false,
-            register: true,
-            class,
-            names,
-            name_en: 0,
-            street: 0,
-            hnr: 0,
-            postcode,
-            adm,
-            x: px,
-            y: py,
-            ext,
-            imp,
-            span: 0.0,
-            osm_id: 0,
-            nums,
-            lang_names: Vec::new(),
-            lines: Vec::new(),
-        });
-        let city = self.adms[adm as usize][0];
-        self.m.note_adm(adm, city);
-        self.m.street_at.insert((key, city, postcode), id);
-        self.m.by_name.entry(key).or_default().push(id);
-    }
 
     /// Reuses the previous tuple when its texts match.
     fn place_adm(&mut self, p: &Place) -> u32 {
@@ -684,10 +593,224 @@ impl Builder {
         }));
         rec
     }
+}
+
+#[allow(clippy::large_enum_variant)] // (boxing the common case would cost an allocation per place)
+enum Item {
+    /// a numbered place and `Numbers::marks` after it
+    Rec(Rec, [u32; 4]),
+    /// a non-highway street: its class depends on the merge, so the builder adds it itself (`Builder::add`)
+    Raw(Box<Place>),
+}
+
+/// Places numbered on a reading thread with numbers of their own (see `Numbers`).
+pub struct LocalBatch {
+    strs: Vec<Box<str>>,
+    keys: Vec<Box<str>>,
+    adms: Vec<[u32; 6]>,
+    classes: Vec<(u32, u32)>,
+    items: Vec<Item>,
+}
+impl LocalBatch {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// The part of `add_batch` that needs no other place: numbers `places` for a shard of languages `langs`.
+pub fn number_batch(langs: u32, places: Vec<Place>) -> LocalBatch {
+    let mut n = Numbers::new(langs);
+    let mut items = Vec::with_capacity(places.len());
+    for mut p in places {
+        if p.kind == Kind::Street && p.key != "highway" {
+            items.push(Item::Raw(Box::new(p)));
+            continue;
+        }
+        let lines = std::mem::take(&mut p.lines);
+        let r = n.rec(&p, lines);
+        items.push(Item::Rec(r, n.marks()));
+    }
+    LocalBatch { strs: n.strs.list, keys: n.keys.list, adms: n.adms, classes: n.classes, items }
+}
+
+/// A batch's numbers in the builder's: filled up to a place's marks just before that place.
+#[derive(Default)]
+struct Remap {
+    strs: Vec<u32>,
+    keys: Vec<u32>,
+    adms: Vec<u32>,
+    classes: Vec<u32>,
+}
+impl Remap {
+    fn advance(&mut self, n: &mut Numbers, lb: &LocalBatch, marks: [u32; 4]) {
+        for s in &lb.strs[self.strs.len()..marks[0] as usize] {
+            self.strs.push(n.strs.id(s));
+        }
+        for k in &lb.keys[self.keys.len()..marks[1] as usize] {
+            self.keys.push(n.keys.id(k));
+        }
+        for a in &lb.adms[self.adms.len()..marks[2] as usize] {
+            let k = a.map(|x| self.strs[x as usize]);
+            self.adms.push(n.adm_of(k));
+        }
+        for &(k, v) in &lb.classes[self.classes.len()..marks[3] as usize] {
+            let k = (self.strs[k as usize], self.strs[v as usize]);
+            let c = match n.class_at.get(&k) {
+                Some(&c) => c,
+                None => {
+                    n.classes.push(k);
+                    n.class_at.insert(k, n.classes.len() as u32 - 1);
+                    n.classes.len() as u32 - 1
+                }
+            };
+            self.classes.push(c);
+        }
+    }
+    fn rec(&self, r: &mut Rec) {
+        let s = |x: u32| self.strs[x as usize];
+        r.adm = self.adms[r.adm as usize];
+        r.city = s(r.city);
+        r.postcode = s(r.postcode);
+        r.adm_langs.iter_mut().for_each(|x| x.2 = s(x.2));
+        if let Some(h) = r.house.as_mut() {
+            h.key = self.keys[h.key as usize];
+            h.street = s(h.street);
+            h.adm = self.adms[h.adm as usize];
+            h.postcode = s(h.postcode);
+            h.hn = s(h.hn);
+        }
+        if let Some(e) = r.entry.as_mut() {
+            e.names.iter_mut().for_each(|x| *x = s(*x));
+            e.key = self.keys[e.key as usize];
+            if e.class != NONE {
+                e.class = self.classes[e.class as usize];
+            }
+            e.name_en = s(e.name_en);
+            e.street = s(e.street);
+            e.hnr = s(e.hnr);
+            e.lang_names.iter_mut().for_each(|x| x.1 = s(x.1));
+        }
+    }
+}
+
+impl Builder {
+    pub fn new(cc: &str, langs: u32) -> Builder {
+        Builder {
+            cc: cc.to_string(),
+            langs,
+            sources: Vec::new(),
+            data_date: String::new(),
+            countries: BTreeMap::new(),
+            stats: Stats::default(),
+            n: Numbers::new(langs),
+            adm_seen: Vec::new(),
+            adm_lang_votes: HashMap::new(),
+            m: Merge::default(),
+            merging: None,
+            queued: 0,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.m.drafts.is_empty() && self.m.houses.is_empty() && self.queued == 0
+    }
+    /// Joins the merging thread.
+    fn settle(&mut self) {
+        if let Some((tx, h)) = self.merging.take() {
+            drop(tx);
+            let mut m = h.join().expect("the merging thread");
+            let s = std::mem::take(&mut m.stats);
+            self.stats.houses_seen += s.houses_seen;
+            self.stats.street_pieces_joined += s.street_pieces_joined;
+            self.stats.streets += s.streets;
+            self.stats.places += s.places;
+            self.stats.pois += s.pois;
+            self.m = m;
+        }
+    }
+    /// Sends records to the merging thread, starting it if needed.
+    fn queue(&mut self, recs: Vec<Rec>) {
+        if recs.is_empty() {
+            return;
+        }
+        if self.merging.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(4);
+            let mut m = std::mem::take(&mut self.m);
+            let h = std::thread::Builder::new()
+                .name(format!("merge {}", self.cc))
+                .spawn(move || {
+                    for batch in rx {
+                        for r in batch {
+                            m.apply(r);
+                        }
+                    }
+                    m
+                })
+                .expect("a merging thread");
+            self.merging = Some((tx, h));
+        }
+        self.queued += recs.len() as u64;
+        let (tx, _) = self.merging.as_ref().unwrap();
+        tx.send(recs).expect("the merging thread stopped");
+    }
+    pub fn add_register_street(&mut self, s: RegisterStreet) {
+        if s.names.is_empty() || s.numbers.is_empty() {
+            return;
+        }
+        self.settle();
+        let key = self.n.street_key(&s.names[0]);
+        let adm = self.n.adm(&s.city, &s.district, "", "", &s.cc, "");
+        let postcode = self.n.strs.id(&s.postcode);
+        let class = self.n.class("highway", "residential");
+        let names = s.names.iter().map(|n| self.n.strs.id(n)).collect();
+        let mut nums = Vec::with_capacity(s.numbers.len());
+        let (mut x, mut y) = (0, 0);
+        for (h, lon, lat) in &s.numbers {
+            (x, y) = (e7(*lon), e7(*lat));
+            if !h.is_empty() {
+                nums.push((self.n.strs.id(h), x, y, 0));
+            }
+        }
+        self.stats.register_streets += 1;
+        self.stats.register_numbers += nums.len() as u64;
+        // (a street's weight before the map's importance joins it: how many houses it has)
+        let imp = 0.05 + 0.01 * (s.numbers.len() as f32).ln_1p().min(5.0);
+        let (ext, px, py) = spread(s.numbers.iter().map(|n| (e7(n.1), e7(n.2)))).unwrap_or(([0; 4], x, y));
+        let id = self.m.drafts.len() as u32;
+        self.m.drafts.push(Draft {
+            kind: Kind::Street as u8,
+            rank: 1,
+            osm_type: 0,
+            from_houses: false,
+            register: true,
+            class,
+            names,
+            name_en: 0,
+            street: 0,
+            hnr: 0,
+            postcode,
+            adm,
+            x: px,
+            y: py,
+            ext,
+            imp,
+            span: 0.0,
+            osm_id: 0,
+            nums,
+            lang_names: Vec::new(),
+            lines: Vec::new(),
+        });
+        let city = self.n.adms[adm as usize][0];
+        self.m.note_adm(adm, city);
+        self.m.street_at.insert((key, city, postcode), id);
+        self.m.by_name.entry(key).or_default().push(id);
+    }
 
     /// Counts a place for its tuple and its vote on the tuple's translated names. In place order.
     fn vote(&mut self, r: &Rec) {
         let adm = r.adm;
+        if self.adm_seen.len() <= adm as usize {
+            self.adm_seen.resize(adm as usize + 1, 0);
+        }
         self.adm_seen[adm as usize] = self.adm_seen[adm as usize].saturating_add(1);
         for &(field, lc, s_id, own) in &r.adm_langs {
             let e = self.adm_lang_votes.entry((adm, field, lc)).or_insert((0, 0, 0));
@@ -707,7 +830,7 @@ impl Builder {
     /// Adds one place without the pipeline.
     pub fn add(&mut self, p: &Place) {
         self.settle();
-        let rec = self.rec(p, p.lines.clone());
+        let rec = self.n.rec(p, p.lines.clone());
         self.vote(&rec);
         let late_class = rec.entry.as_ref().is_some_and(|e| e.class == NONE);
         let made = self.m.apply(rec);
@@ -718,7 +841,7 @@ impl Builder {
         self.stats.places += s.places;
         self.stats.pois += s.pois;
         if let (true, Some(i)) = (late_class, made) {
-            self.m.drafts[i].class = self.class(&p.key, &p.value);
+            self.m.drafts[i].class = self.n.class(&p.key, &p.value);
         }
     }
 
@@ -733,10 +856,36 @@ impl Builder {
                 continue;
             }
             let lines = std::mem::take(&mut p.lines);
-            let r = self.rec(p, lines);
+            let r = self.n.rec(p, lines);
             self.vote(&r);
             if r.house.is_some() || r.entry.is_some() {
                 recs.push(r);
+            }
+        }
+        self.queue(recs);
+    }
+
+    /// Adds a batch numbered on a reading thread, in order: before each place, the texts, keys, tuples and classes
+    /// it was first to number get the builder's numbers, so they are numbered as if the place were added here.
+    /// Takes the batch's places; what is left of it can be dropped anywhere.
+    pub fn add_local(&mut self, lb: &mut LocalBatch) {
+        let items = std::mem::take(&mut lb.items);
+        let mut map = Remap::default();
+        let mut recs = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Item::Rec(mut r, marks) => {
+                    map.advance(&mut self.n, lb, marks);
+                    map.rec(&mut r);
+                    self.vote(&r);
+                    if r.house.is_some() || r.entry.is_some() {
+                        recs.push(r);
+                    }
+                }
+                Item::Raw(p) => {
+                    self.queue(std::mem::take(&mut recs));
+                    self.add(&p);
+                }
             }
         }
         self.queue(recs);
@@ -747,7 +896,7 @@ impl Builder {
     /// The street a house belongs to, if it is known: by name, town and postcode, else the nearest of that name
     /// within 2 km.
     fn street_of(&self, h: &House) -> Option<u32> {
-        let city = self.adms[h.adm as usize][0];
+        let city = self.n.adms[h.adm as usize][0];
         if let Some(&t) = self.m.street_at.get(&(h.key, city, h.postcode)) {
             return Some(t);
         }
@@ -756,7 +905,7 @@ impl Builder {
             let d = &self.m.drafts[i as usize];
             // (a street of the same name in the next town is another street; a register names towns its own way,
             // so its streets are matched by distance alone)
-            if !d.register && self.adms[d.adm as usize][0] != city {
+            if !d.register && self.n.adms[d.adm as usize][0] != city {
                 continue;
             }
             let m = km(d.x, d.y, h.x, h.y);
@@ -769,8 +918,8 @@ impl Builder {
 
     fn attach_houses(&mut self) {
         let houses = std::mem::take(&mut self.m.houses);
-        let class = self.class("highway", "residential");
-        let empty = self.strs.id("");
+        let class = self.n.class("highway", "residential");
+        let empty = self.n.strs.id("");
         // pieces of a street for the houses of one part of the town (suburb or district) that the street's own
         // entry does not name: "Fischerweg 5a, Nofels" where the street is known as "Fischerweg, Feldkirch"
         let mut part_at: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
@@ -785,11 +934,11 @@ impl Builder {
         // where an early way segment carried a minority/PO-box postcode)
         let mut pc_tally: HashMap<(u32, u32), u32> = HashMap::new();
         for h in &houses {
-            let part = self.adms[h.adm as usize][1];
+            let part = self.n.adms[h.adm as usize][1];
             let Some(t) = self.street_of(h) else { continue };
             let d = &self.m.drafts[t as usize];
             if d.register {
-                let ha = self.adms[h.adm as usize];
+                let ha = self.n.adms[h.adm as usize];
                 if ha[3] != empty || ha[5] != empty {
                     let e = above.entry(t).or_insert((empty, empty, empty));
                     if e.0 == empty && ha[2] != empty {
@@ -802,7 +951,7 @@ impl Builder {
                         e.2 = ha[5];
                     }
                 }
-                if part != empty && self.adms[d.adm as usize][1] == empty {
+                if part != empty && self.n.adms[d.adm as usize][1] == empty {
                     *tally.entry((t, part)).or_default() += 1;
                 }
             } else if h.postcode != empty {
@@ -820,7 +969,7 @@ impl Builder {
         for (&(t, pc), &n) in &pc_tally {
             let keep = self.m.drafts[t as usize].postcode == pc;
             let m = most_pc.entry(t).or_insert((0, false, pc));
-            if (n, keep, self.strs.get(pc)) > (m.0, m.1, self.strs.get(m.2)) {
+            if (n, keep, self.n.strs.get(pc)) > (m.0, m.1, self.n.strs.get(m.2)) {
                 *m = (n, keep, pc);
             }
         }
@@ -832,15 +981,15 @@ impl Builder {
         let mut most_pc: Vec<_> = most_pc.into_iter().collect();
         most_pc.sort_unstable_by_key(|e| e.0);
         for (t, (_, part)) in most {
-            let mut k = self.adms[self.m.drafts[t as usize].adm as usize];
+            let mut k = self.n.adms[self.m.drafts[t as usize].adm as usize];
             k[1] = part;
-            self.m.drafts[t as usize].adm = self.adm_of(k);
+            self.m.drafts[t as usize].adm = self.n.adm_of(k);
         }
         for (t, (_, _, pc)) in most_pc {
             self.m.drafts[t as usize].postcode = pc;
         }
         for (t, (county, state, loc)) in above {
-            let mut k = self.adms[self.m.drafts[t as usize].adm as usize];
+            let mut k = self.n.adms[self.m.drafts[t as usize].adm as usize];
             let mut changed = false;
             if k[2] == empty && county != empty {
                 k[2] = county;
@@ -855,16 +1004,16 @@ impl Builder {
                 changed = true;
             }
             if changed {
-                self.m.drafts[t as usize].adm = self.adm_of(k);
+                self.m.drafts[t as usize].adm = self.n.adm_of(k);
             }
         }
         for h in &houses {
-            let city = self.adms[h.adm as usize][0];
-            let part = self.adms[h.adm as usize][1];
+            let city = self.n.adms[h.adm as usize][0];
+            let part = self.n.adms[h.adm as usize][1];
             let mut target = self.street_of(h);
             if let Some(t) = target {
                 let d = &self.m.drafts[t as usize];
-                let d_part = self.adms[d.adm as usize][1];
+                let d_part = self.n.adms[d.adm as usize][1];
                 let diff_part = part != empty && d_part != part;
                 let diff_pc = !d.register && h.postcode != empty && d.postcode != h.postcode;
                 if diff_part || diff_pc {
@@ -949,8 +1098,8 @@ impl Builder {
             if !self.m.drafts[from as usize].register {
                 continue;
             }
-            let have: std::collections::HashSet<String> = self.m.drafts[piece as usize].nums.iter().map(|n| norm_num(self.strs.get(n.0))).collect();
-            let strs = &self.strs;
+            let have: std::collections::HashSet<String> = self.m.drafts[piece as usize].nums.iter().map(|n| norm_num(self.n.strs.get(n.0))).collect();
+            let strs = &self.n.strs;
             self.m.drafts[from as usize].nums.retain(|n| !have.contains(&norm_num(strs.get(n.0))));
         }
         for d in self.m.drafts.iter_mut().filter(|d| d.from_houses) {
@@ -970,8 +1119,8 @@ impl Builder {
         self.m.street_at = FxMap::default();
         self.m.by_name = FxMap::default();
         let langs = self.langs;
-        let strs = &self.strs;
-        let classes = &self.classes;
+        let strs = &self.n.strs;
+        let classes = &self.n.classes;
 
         // ---- rank: importance, places a little before streets before objects
         let rank = |d: &Draft| {
@@ -1051,7 +1200,7 @@ impl Builder {
             }
         }
         let countries = &self.countries;
-        let adm_list: Vec<(u32, [u32; 6])> = self.adms.iter().enumerate().map(|(i, a)| (i as u32, *a)).collect();
+        let adm_list: Vec<(u32, [u32; 6])> = self.n.adms.iter().enumerate().map(|(i, a)| (i as u32, *a)).collect();
         let adm_langs_ref = &adm_langs;
         let adm_parts = on_threads(&adm_list, par, |(i, a)| adm_words(*i, a, adm_langs_ref, strs, countries, langs));
         let adm_items: Vec<&ListWords> = adm_parts.iter().flatten().collect();
@@ -1121,7 +1270,7 @@ impl Builder {
                 used[s as usize] = true;
             }
         }
-        for a in &self.adms {
+        for a in &self.n.adms {
             a.iter().for_each(|&s| used[s as usize] = true);
         }
         for &s in adm_langs.values() {
@@ -1170,7 +1319,7 @@ impl Builder {
         w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
 
         // section groups are built in memory in parallel, then written in their usual order
-        let adms = &self.adms;
+        let adms = &self.n.adms;
         type Job<'a> = Box<dyn FnOnce() -> io::Result<Sections> + Send + 'a>;
         let jobs: Vec<Job> = vec![
             Box::new(|| {

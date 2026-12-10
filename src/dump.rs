@@ -631,6 +631,17 @@ fn parse_line(line: &[u8], out: &mut Vec<Event>) -> bool {
 /// Reads a dump as a stream: one thread reads lines, `threads` of them parse, and `each` gets every object in
 /// the dump's order. A line that cannot be read is counted and skipped. Returns (lines, unreadable lines).
 pub fn read(input: impl Read + Send, threads: usize, mut each: impl FnMut(Event)) -> std::io::Result<(u64, u64)> {
+    read_batches(input, threads, |events| events, |events| events.into_iter().for_each(&mut each))
+}
+
+/// Like `read`, but each batch's events go through `map` on the thread that parsed them, and `each` gets the results
+/// in the dump's order.
+pub fn read_batches<T: Send>(
+    input: impl Read + Send,
+    threads: usize,
+    map: impl Fn(Vec<Event>) -> T + Sync,
+    mut each: impl FnMut(T),
+) -> std::io::Result<(u64, u64)> {
     use std::sync::mpsc::sync_channel;
     use std::sync::{Arc, Condvar, Mutex};
     const BATCH: usize = 4 << 20;
@@ -639,7 +650,8 @@ pub fn read(input: impl Read + Send, threads: usize, mut each: impl FnMut(Event)
     let window = Arc::new((Mutex::new(0u64), Condvar::new()));
     let (to_parse, parse_rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
     let parse_rx = Arc::new(Mutex::new(parse_rx));
-    let (to_main, main_rx) = sync_channel::<(u64, Vec<Event>, u64, u64)>(threads * 2);
+    let (to_main, main_rx) = sync_channel::<(u64, T, u64, u64)>(threads * 2);
+    let map = &map;
     std::thread::scope(|sc| {
         // whole lines, a few megabytes at a time, bounded by in-flight window so `waiting` cannot grow unbounded
         let reader_window = window.clone();
@@ -683,21 +695,21 @@ pub fn read(input: impl Read + Send, threads: usize, mut each: impl FnMut(Event)
                         bad += 1;
                     }
                 }
-                if tx.send((seq, out, lines, bad)).is_err() {
+                if tx.send((seq, map(out), lines, bad)).is_err() {
                     return;
                 }
             });
         }
         drop(to_main);
-        let mut waiting: BTreeMap<u64, Vec<Event>> = BTreeMap::new();
+        let mut waiting: BTreeMap<u64, T> = BTreeMap::new();
         let (mut next, mut lines, mut bad) = (0u64, 0u64, 0u64);
-        for (seq, events, l, b) in main_rx {
+        for (seq, mapped, l, b) in main_rx {
             lines += l;
             bad += b;
-            waiting.insert(seq, events);
+            waiting.insert(seq, mapped);
             let mut advanced = false;
-            while let Some(events) = waiting.remove(&next) {
-                events.into_iter().for_each(&mut each);
+            while let Some(mapped) = waiting.remove(&next) {
+                each(mapped);
                 next += 1;
                 advanced = true;
             }
