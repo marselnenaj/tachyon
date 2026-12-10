@@ -253,6 +253,22 @@ fn txt_mapping(args: &[String]) -> HashMap<String, String> {
     mapping
 }
 
+/// Asks for a 1 MB pipe when the dump comes through one: with the usual 64 KB, the decompressor and the reading
+/// thread wake each other some 15000 times a second. Nothing happens when stdin is not a pipe.
+#[cfg(target_os = "linux")]
+fn grow_stdin_pipe() {
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_SETPIPE_SZ: i32 = 1031;
+    // SAFETY: fcntl on fd 0 changes only the pipe's size and fails harmlessly on anything else
+    unsafe {
+        fcntl(0, F_SETPIPE_SZ, 1 << 20);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn grow_stdin_pipe() {}
+
 fn build(args: &[String]) {
     one_source(args);
     // flags only the text lane reads: say so when another source is given
@@ -382,7 +398,10 @@ fn build(args: &[String]) {
         return;
     }
     let input: Box<dyn std::io::Read + Send> = match arg(args, "--dump").as_deref() {
-        Some("-") => Box::new(std::io::stdin()),
+        Some("-") => {
+            grow_stdin_pipe();
+            Box::new(std::io::stdin())
+        }
         Some(p) => Box::new(std::fs::File::open(p).expect("the dump")),
         None => {
             eprintln!("--dump <file or ->");

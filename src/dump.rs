@@ -6,7 +6,7 @@ use crate::build::{Kind, Place};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::sync::OnceLock;
 
 /// Languages whose `name:xx` is indexed besides the local name and the English one.
@@ -656,8 +656,11 @@ pub fn read_batches<T: Send>(
         // whole lines, a few megabytes at a time, bounded by in-flight window so `waiting` cannot grow unbounded
         let reader_window = window.clone();
         let reader = sc.spawn(move || -> std::io::Result<()> {
-            let mut rd = BufReader::with_capacity(1 << 22, input);
+            // (read in blocks and cut at the last line end: reading line by line made this thread the bottleneck)
+            let mut rd = input;
             let mut seq = 0u64;
+            let mut carry: Vec<u8> = Vec::new();
+            let mut eof = false;
             loop {
                 {
                     let (mu, cv) = &*reader_window;
@@ -667,10 +670,24 @@ pub fn read_batches<T: Send>(
                     }
                 }
                 let mut batch: Vec<u8> = Vec::with_capacity(BATCH + (1 << 16));
-                while batch.len() < BATCH {
-                    if rd.read_until(b'\n', &mut batch)? == 0 {
-                        break;
+                batch.append(&mut carry);
+                let mut filled = batch.len();
+                // a line longer than a batch makes the batch grow until it ends
+                while !eof && (filled < BATCH || !batch[..filled].contains(&b'\n')) {
+                    if batch.len() < filled + (1 << 16) {
+                        batch.resize((filled + (1 << 16)).max(BATCH), 0);
                     }
+                    let n = rd.read(&mut batch[filled..])?;
+                    if n == 0 {
+                        eof = true;
+                    }
+                    filled += n;
+                }
+                batch.truncate(filled);
+                if !eof {
+                    let end = batch.iter().rposition(|&b| b == b'\n').expect("a line end") + 1;
+                    carry.extend_from_slice(&batch[end..]);
+                    batch.truncate(end);
                 }
                 if batch.is_empty() {
                     return Ok(());
