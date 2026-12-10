@@ -100,7 +100,7 @@ cargo install --git https://github.com/marselnenaj/tachyon
 
 # Download one country from GraphHopper's weekly Photon export and build a shard
 curl -LO https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst
-zstd -dc photon-dump-austria-1.0-latest.jsonl.zst | tachyon build --dump - --out shards
+tachyon build --dump photon-dump-austria-1.0-latest.jsonl.zst --out shards --threads 8
 
 # Or build a shard from your own CSV/TSV table (header row, lat/lon columns)
 tachyon build --txt addresses.csv --cc at --out shards
@@ -120,12 +120,21 @@ docker run -p 8789:8789 -v "$PWD/shards:/data:ro" ghcr.io/marselnenaj/tachyon
 
 `tachyon serve` handles `SIGTERM` and `SIGINT` directly, so `docker stop` exits immediately without `--init`. To build the image yourself: `docker build -t tachyon .`
 
-### Build the entire planet (~22 minutes on one machine)
+### Build the entire planet
+
+`--dump` takes the `.jsonl.zst` file directly (or `-` for stdin). GraphHopper's dump is a single zstd frame, which
+only one core can decompress; recompress it once with `pzstd` into many frames and the reading threads decompress
+it in parallel:
 
 ```sh
-zstd -dc photon-dump-planet-1.0-latest.jsonl.zst | tachyon build --dump - --out world --world
+zstd -dc photon-dump-planet-1.0-latest.jsonl.zst | pzstd -p 16 -3 -c > planet.pz.zst   # once, ~12 minutes
+tachyon build --dump planet.pz.zst --out world --world --threads 30
 tachyon serve --data world --listen 127.0.0.1:8789
 ```
+
+On a 32-thread machine this builds the planet in about 7 minutes, with a peak of about 31 GB of memory: several
+countries are built at once. With fewer threads it uses less of both. The output is the same whatever the thread
+count or the input's framing.
 
 ### Build directly from a raw `.osm.pbf` extract
 

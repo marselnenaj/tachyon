@@ -161,13 +161,40 @@ pub struct Writer {
 }
 const HEADER: u64 = 16 + (N_SEC as u64) * 24;
 
-impl Writer {
-    pub fn create(path: &Path) -> io::Result<Writer> {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-        w.write_all(&vec![0u8; HEADER as usize])?;
-        Ok(Writer { w, pos: HEADER, table: Vec::new(), open: None })
+/// Where sections go: the file, or memory (`Sections`).
+#[allow(clippy::len_without_is_empty)]
+pub trait SecWrite {
+    fn begin(&mut self, s: Sec) -> io::Result<()>;
+    fn write(&mut self, b: &[u8]) -> io::Result<()>;
+    /// How many bytes the open section has so far.
+    fn len(&self) -> u64;
+    fn end(&mut self);
+    fn section(&mut self, s: Sec, b: &[u8]) -> io::Result<()> {
+        self.begin(s)?;
+        self.write(b)?;
+        self.end();
+        Ok(())
     }
-    pub fn begin(&mut self, s: Sec) -> io::Result<()> {
+    fn section_u32(&mut self, s: Sec, v: &[u32]) -> io::Result<()> {
+        self.begin(s)?;
+        for x in v {
+            self.write(&x.to_le_bytes())?;
+        }
+        self.end();
+        Ok(())
+    }
+    fn section_u64(&mut self, s: Sec, v: &[u64]) -> io::Result<()> {
+        self.begin(s)?;
+        for x in v {
+            self.write(&x.to_le_bytes())?;
+        }
+        self.end();
+        Ok(())
+    }
+}
+
+impl SecWrite for Writer {
+    fn begin(&mut self, s: Sec) -> io::Result<()> {
         assert!(self.open.is_none());
         let pad = (8 - self.pos % 8) % 8;
         self.w.write_all(&[0u8; 8][..pad as usize])?;
@@ -175,38 +202,58 @@ impl Writer {
         self.open = Some((s as u32, self.pos));
         Ok(())
     }
-    pub fn write(&mut self, b: &[u8]) -> io::Result<()> {
+    fn write(&mut self, b: &[u8]) -> io::Result<()> {
         self.pos += b.len() as u64;
         self.w.write_all(b)
     }
-    /// How many bytes the open section has so far.
-    pub fn len(&self) -> u64 {
+    fn len(&self) -> u64 {
         self.pos - self.open.expect("a section is open").1
     }
-    pub fn end(&mut self) {
+    fn end(&mut self) {
         let (id, start) = self.open.take().expect("a section is open");
         self.table.push((id, start, self.pos - start));
     }
-    pub fn section(&mut self, s: Sec, b: &[u8]) -> io::Result<()> {
-        self.begin(s)?;
-        self.write(b)?;
-        self.end();
+}
+
+/// Sections built in memory, written later with `Writer::append`.
+#[derive(Default)]
+pub struct Sections {
+    done: Vec<(Sec, Vec<u8>)>,
+    open: Option<(Sec, Vec<u8>)>,
+}
+impl SecWrite for Sections {
+    fn begin(&mut self, s: Sec) -> io::Result<()> {
+        assert!(self.open.is_none());
+        self.open = Some((s, Vec::new()));
         Ok(())
     }
-    pub fn section_u32(&mut self, s: Sec, v: &[u32]) -> io::Result<()> {
-        self.begin(s)?;
-        for x in v {
-            self.write(&x.to_le_bytes())?;
-        }
-        self.end();
+    fn write(&mut self, b: &[u8]) -> io::Result<()> {
+        self.open.as_mut().expect("a section is open").1.extend_from_slice(b);
         Ok(())
     }
-    pub fn section_u64(&mut self, s: Sec, v: &[u64]) -> io::Result<()> {
-        self.begin(s)?;
-        for x in v {
-            self.write(&x.to_le_bytes())?;
+    fn len(&self) -> u64 {
+        self.open.as_ref().expect("a section is open").1.len() as u64
+    }
+    fn end(&mut self) {
+        let s = self.open.take().expect("a section is open");
+        self.done.push(s);
+    }
+}
+
+impl Writer {
+    pub fn create(path: &Path) -> io::Result<Writer> {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        w.write_all(&vec![0u8; HEADER as usize])?;
+        Ok(Writer { w, pos: HEADER, table: Vec::new(), open: None })
+    }
+    /// Writes `s` as if its sections had been written here directly.
+    pub fn append(&mut self, s: Sections) -> io::Result<()> {
+        assert!(s.open.is_none(), "a section is still open");
+        for (sec, b) in s.done {
+            self.begin(sec)?;
+            self.write(&b)?;
+            self.end();
         }
-        self.end();
         Ok(())
     }
     pub fn finish(mut self) -> io::Result<u64> {
@@ -229,7 +276,7 @@ impl Writer {
 
 /// Sorted strings, front-coded: the first of every block in full, the others as what they share with the one
 /// before and what follows. Returns the offset of every block.
-pub fn write_front_coded<S: AsRef<str>>(w: &mut Writer, sorted: &[S]) -> io::Result<Vec<u32>> {
+pub fn write_front_coded<S: AsRef<str>>(w: &mut impl SecWrite, sorted: &[S]) -> io::Result<Vec<u32>> {
     let mut blocks = Vec::with_capacity(sorted.len() / FC_BLOCK + 1);
     let mut buf = Vec::with_capacity(256);
     let mut prev: &[u8] = b"";

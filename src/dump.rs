@@ -6,7 +6,7 @@ use crate::build::{Kind, Place};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::sync::OnceLock;
 
 /// Languages whose `name:xx` is indexed besides the local name and the English one.
@@ -49,11 +49,57 @@ fn picked<'de, A: MapAccess<'de>>(mut map: A, slot: fn(&str) -> u8) -> Result<Ve
     }
     Ok(out)
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// A string, or anything else skipped (not `untagged`, which buffers the value first).
 enum Text {
     S(String),
-    Other(IgnoredAny),
+    Other,
+}
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Text, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Text;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Text, E> {
+                Ok(Text::S(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Text, E> {
+                Ok(Text::S(v))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_none<E>(self) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Text, D::Error> {
+                Text::deserialize(d)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<Text, A::Error> {
+                while s.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Text::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Text, A::Error> {
+                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Text::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 const NAME: u8 = 1;
@@ -320,11 +366,32 @@ struct RawPlace {
     #[serde(default)]
     extra: Extra,
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// One place or a list, read in one pass (not `untagged`, which buffers the whole object first).
 enum OneOrMany {
     Many(Vec<RawPlace>),
     One(Box<RawPlace>),
+}
+impl<'de> Deserialize<'de> for OneOrMany {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<OneOrMany, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OneOrMany;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a place or a list of places")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<OneOrMany, A::Error> {
+                let mut v = Vec::with_capacity(s.size_hint().unwrap_or(0));
+                while let Some(p) = s.next_element()? {
+                    v.push(p);
+                }
+                Ok(OneOrMany::Many(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<OneOrMany, A::Error> {
+                RawPlace::deserialize(serde::de::value::MapAccessDeserializer::new(m)).map(|p| OneOrMany::One(Box::new(p)))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 #[derive(Deserialize)]
 struct PlaceLine {
@@ -518,15 +585,22 @@ fn place(mut p: RawPlace) -> Option<Place> {
         lang_names,
         adm_langs,
         lines,
+        keys: None,
     })
+}
+
+fn ready(mut p: Place) -> Event {
+    let cc = if p.cc.is_empty() { "xx" } else { p.cc.as_str() };
+    p.precompute_keys(crate::text::country_langs(cc));
+    Event::Place(p)
 }
 
 fn parse_line(line: &[u8], out: &mut Vec<Event>) -> bool {
     let head = &line[..line.len().min(40)];
     if find(head, b"\"Place\"") {
         match serde_json::from_slice::<PlaceLine>(line) {
-            Ok(PlaceLine { content: OneOrMany::Many(v) }) => out.extend(v.into_iter().filter_map(place).map(Event::Place)),
-            Ok(PlaceLine { content: OneOrMany::One(p) }) => out.extend(place(*p).map(Event::Place)),
+            Ok(PlaceLine { content: OneOrMany::Many(v) }) => out.extend(v.into_iter().filter_map(place).map(ready)),
+            Ok(PlaceLine { content: OneOrMany::One(p) }) => out.extend(place(*p).map(ready)),
             Err(_) => return false,
         }
     } else if find(head, b"NominatimDumpFile") {
@@ -557,73 +631,280 @@ fn parse_line(line: &[u8], out: &mut Vec<Event>) -> bool {
 /// Reads a dump as a stream: one thread reads lines, `threads` of them parse, and `each` gets every object in
 /// the dump's order. A line that cannot be read is counted and skipped. Returns (lines, unreadable lines).
 pub fn read(input: impl Read + Send, threads: usize, mut each: impl FnMut(Event)) -> std::io::Result<(u64, u64)> {
+    read_batches(input, threads, |events| events, |events| events.into_iter().for_each(&mut each))
+}
+
+/// Like `read`, but each batch's events go through `map` on the thread that parsed them, and `each` gets the results
+/// in the dump's order.
+pub fn read_batches<T: Send>(
+    input: impl Read + Send,
+    threads: usize,
+    map: impl Fn(Vec<Event>) -> T + Sync,
+    each: impl FnMut(T),
+) -> std::io::Result<(u64, u64)> {
+    run(threads, |feed: &mut Feed| read_blocks(input, feed), map, each)
+}
+
+/// Like `read_batches`, for a zstd file of many frames (as `pzstd` writes): the reading threads decompress the
+/// frames themselves, so no single thread decompresses or copies the whole dump.
+pub fn read_frames<T: Send>(
+    data: &[u8],
+    threads: usize,
+    map: impl Fn(Vec<Event>) -> T + Sync,
+    each: impl FnMut(T),
+) -> std::io::Result<(u64, u64)> {
+    run(
+        threads,
+        |feed: &mut Feed| {
+            let mut off = 0;
+            while off < data.len() {
+                let rest = &data[off..];
+                let len = zstd::zstd_safe::find_frame_compressed_size(rest)
+                    .map_err(|_| std::io::Error::other(format!("not a zstd frame at byte {off}")))?;
+                let magic = u32::from_le_bytes(rest[..4].try_into().unwrap());
+                // (skippable frames, such as pzstd's frame sizes, carry no text)
+                if magic & 0xFFFF_FFF0 != 0x184D_2A50 && !feed.send(Job::Frame(rest[..len].to_vec())) {
+                    return Ok(());
+                }
+                off += len;
+            }
+            Ok(())
+        },
+        map,
+        each,
+    )
+}
+
+/// Whether a file is zstd made of many frames, so `read_frames` can read it: pzstd starts with a skippable frame.
+pub fn is_multi_frame(data: &[u8]) -> bool {
+    data.len() >= 4 && u32::from_le_bytes(data[..4].try_into().unwrap()) & 0xFFFF_FFF0 == 0x184D_2A50
+}
+
+/// Whether a file starts like zstd.
+pub fn is_zstd(head: &[u8]) -> bool {
+    head.len() >= 4 && u32::from_le_bytes(head[..4].try_into().unwrap()) == 0xFD2F_B528
+}
+
+/// The most text a frame may hold once decompressed, and the longest line: a dump's frames hold a few megabytes
+/// and its lines a few kilobytes, so anything far larger is a broken or hostile file, not one to read into memory.
+const MAX_FRAME: usize = 64 << 20;
+const MAX_LINE: usize = 64 << 20;
+
+/// A piece of the dump for a reading thread: whole lines, or a zstd frame whose ends may cut lines.
+pub enum Job {
+    Lines(Vec<u8>),
+    Frame(Vec<u8>),
+}
+
+/// Hands jobs to the reading threads, at most so many ahead of the ones already given to `each`.
+pub struct Feed {
+    tx: std::sync::mpsc::SyncSender<(u64, Job)>,
+    window: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    max_in_flight: u64,
+    seq: u64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Feed {
+    /// false: reading has stopped
+    fn send(&mut self, job: Job) -> bool {
+        use std::sync::atomic::Ordering;
+        {
+            let (mu, cv) = &*self.window;
+            let mut emitted = mu.lock().unwrap();
+            while self.seq.saturating_sub(*emitted) >= self.max_in_flight && !self.stop.load(Ordering::Relaxed) {
+                emitted = cv.wait(emitted).unwrap();
+            }
+        }
+        if self.stop.load(Ordering::Relaxed) || self.tx.send((self.seq, job)).is_err() {
+            return false;
+        }
+        self.seq += 1;
+        true
+    }
+}
+
+/// Reads a stream in blocks of whole lines.
+fn read_blocks(mut rd: impl Read, feed: &mut Feed) -> std::io::Result<()> {
+    // (read in blocks and cut at the last line end: reading line by line made this thread the bottleneck)
+    const BATCH: usize = 4 << 20;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut eof = false;
+    loop {
+        let mut batch: Vec<u8> = Vec::with_capacity(BATCH + (1 << 16));
+        batch.append(&mut carry);
+        let mut filled = batch.len();
+        // a line longer than a batch makes the batch grow until it ends
+        while !eof && (filled < BATCH || !batch[..filled].contains(&b'\n')) {
+            if filled > BATCH + MAX_LINE {
+                return Err(std::io::Error::other(format!("a line of the dump is longer than {} MB", MAX_LINE >> 20)));
+            }
+            if batch.len() < filled + (1 << 16) {
+                batch.resize((filled + (1 << 16)).max(BATCH), 0);
+            }
+            let n = rd.read(&mut batch[filled..])?;
+            if n == 0 {
+                eof = true;
+            }
+            filled += n;
+        }
+        batch.truncate(filled);
+        if !eof {
+            let end = batch.iter().rposition(|&b| b == b'\n').expect("a line end") + 1;
+            carry.extend_from_slice(&batch[end..]);
+            batch.truncate(end);
+        }
+        if batch.is_empty() || !feed.send(Job::Lines(batch)) {
+            return Ok(());
+        }
+    }
+}
+
+/// What a reading thread made of a job: the job's whole lines through `map`, and for a frame the bytes before
+/// its first and after its last line end, which belong to lines that cross into the frames next to it.
+struct Done<T> {
+    head: Vec<u8>,
+    /// whether the job has a line end at all (else all its bytes are in `head`)
+    ends: bool,
+    mapped: T,
+    tail: Vec<u8>,
+    lines: u64,
+    bad: u64,
+}
+
+fn parse_lines(text: &[u8], out: &mut Vec<Event>) -> (u64, u64) {
+    let (mut lines, mut bad) = (0, 0);
+    for line in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        lines += 1;
+        if !parse_line(line, out) {
+            bad += 1;
+        }
+    }
+    (lines, bad)
+}
+
+/// The reading threads take jobs from `produce`; `each` gets their results in the dump's order. Lines cut by
+/// frame ends are joined and read here, in order, so the result does not depend on how the dump was cut.
+fn run<T: Send>(
+    threads: usize,
+    produce: impl FnOnce(&mut Feed) -> std::io::Result<()> + Send,
+    map: impl Fn(Vec<Event>) -> T + Sync,
+    mut each: impl FnMut(T),
+) -> std::io::Result<(u64, u64)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::sync_channel;
     use std::sync::{Arc, Condvar, Mutex};
-    const BATCH: usize = 4 << 20;
     let threads = threads.max(1);
-    let max_in_flight = (threads * 4) as u64;
     let window = Arc::new((Mutex::new(0u64), Condvar::new()));
-    let (to_parse, parse_rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (to_parse, parse_rx) = sync_channel::<(u64, Job)>(threads * 2);
     let parse_rx = Arc::new(Mutex::new(parse_rx));
-    let (to_main, main_rx) = sync_channel::<(u64, Vec<Event>, u64, u64)>(threads * 2);
+    let (to_main, main_rx) = sync_channel::<(u64, Result<Done<T>, String>)>(threads * 2);
+    let map = &map;
+    // (on any way out of here, a panic included, the reader stops waiting, so the error ends the build instead of
+    // leaving it hanging)
+    struct Stop(Arc<AtomicBool>, Arc<(Mutex<u64>, Condvar)>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            let _guard = self.1 .0.lock();
+            self.1 .1.notify_all();
+        }
+    }
     std::thread::scope(|sc| {
-        // whole lines, a few megabytes at a time, bounded by in-flight window so `waiting` cannot grow unbounded
-        let reader_window = window.clone();
-        let reader = sc.spawn(move || -> std::io::Result<()> {
-            let mut rd = BufReader::with_capacity(1 << 22, input);
-            let mut seq = 0u64;
-            loop {
-                {
-                    let (mu, cv) = &*reader_window;
-                    let mut emitted = mu.lock().unwrap();
-                    while seq.saturating_sub(*emitted) >= max_in_flight {
-                        emitted = cv.wait(emitted).unwrap();
-                    }
-                }
-                let mut batch: Vec<u8> = Vec::with_capacity(BATCH + (1 << 16));
-                while batch.len() < BATCH {
-                    if rd.read_until(b'\n', &mut batch)? == 0 {
-                        break;
-                    }
-                }
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                if to_parse.send((seq, batch)).is_err() {
-                    return Ok(());
-                }
-                seq += 1;
-            }
-        });
+        let _stop = Stop(stop.clone(), window.clone());
+        let mut feed = Feed { tx: to_parse, window: window.clone(), max_in_flight: (threads * 4) as u64, seq: 0, stop: stop.clone() };
+        let reader = sc.spawn(move || produce(&mut feed));
         for _ in 0..threads {
             let rx = parse_rx.clone();
             let tx = to_main.clone();
-            sc.spawn(move || loop {
-                let next = rx.lock().unwrap().recv();
-                let Ok((seq, batch)) = next else { return };
-                let mut out = Vec::new();
-                let (mut lines, mut bad) = (0u64, 0u64);
-                for line in batch.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                    lines += 1;
-                    if !parse_line(line, &mut out) {
-                        bad += 1;
+            let stop = Stop(stop.clone(), window.clone());
+            sc.spawn(move || {
+                let _stop = stop;
+                loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok((seq, job)) = next else { return };
+                    let mut out = Vec::new();
+                    let done = match job {
+                        Job::Lines(text) => {
+                            let (lines, bad) = parse_lines(&text, &mut out);
+                            Ok(Done { head: Vec::new(), ends: false, mapped: map(out), tail: Vec::new(), lines, bad })
+                        }
+                        Job::Frame(z) => {
+                            // (decompressed through a bounded reader: a small frame may expand to any size)
+                            let mut text = Vec::new();
+                            let read = zstd::stream::read::Decoder::with_buffer(&z[..])
+                                .and_then(|d| d.take(MAX_FRAME as u64 + 1).read_to_end(&mut text));
+                            let failed = match read {
+                                Err(e) => Some(format!("a zstd frame of the dump: {e}")),
+                                Ok(_) if text.len() > MAX_FRAME => {
+                                    Some(format!("a zstd frame of the dump holds more than {} MB", MAX_FRAME >> 20))
+                                }
+                                Ok(_) => None,
+                            };
+                            if let Some(e) = failed {
+                                let _ = tx.send((seq, Err(e)));
+                                return;
+                            }
+                            Ok(match (text.iter().position(|&b| b == b'\n'), text.iter().rposition(|&b| b == b'\n')) {
+                                (Some(i), Some(j)) => {
+                                    let (lines, bad) = parse_lines(&text[i + 1..=j], &mut out);
+                                    Done {
+                                        head: text[..=i].to_vec(),
+                                        ends: true,
+                                        mapped: map(out),
+                                        tail: text[j + 1..].to_vec(),
+                                        lines,
+                                        bad,
+                                    }
+                                }
+                                _ => Done { head: text, ends: false, mapped: map(out), tail: Vec::new(), lines: 0, bad: 0 },
+                            })
+                        }
+                    };
+                    if tx.send((seq, done)).is_err() {
+                        return;
                     }
-                }
-                if tx.send((seq, out, lines, bad)).is_err() {
-                    return;
                 }
             });
         }
         drop(to_main);
-        let mut waiting: BTreeMap<u64, Vec<Event>> = BTreeMap::new();
+        // (only the reading threads hold the queue: once they have all stopped, the reader's send fails instead of
+        // waiting for room forever)
+        drop(parse_rx);
+        let mut waiting: BTreeMap<u64, Done<T>> = BTreeMap::new();
         let (mut next, mut lines, mut bad) = (0u64, 0u64, 0u64);
-        for (seq, events, l, b) in main_rx {
-            lines += l;
-            bad += b;
-            waiting.insert(seq, events);
+        // the start of a line that a frame cut
+        let mut carry: Vec<u8> = Vec::new();
+        let joined = |text: &[u8]| -> (u64, u64, Option<T>) {
+            let mut out = Vec::new();
+            let (l, b) = parse_lines(text, &mut out);
+            (l, b, (l > 0).then(|| map(out)))
+        };
+        let mut failed = None;
+        'read: for (seq, done) in main_rx {
+            match done {
+                Ok(d) => waiting.insert(seq, d),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
             let mut advanced = false;
-            while let Some(events) = waiting.remove(&next) {
-                events.into_iter().for_each(&mut each);
+            while let Some(d) = waiting.remove(&next) {
+                lines += d.lines;
+                bad += d.bad;
+                carry.extend_from_slice(&d.head);
+                if carry.len() > MAX_LINE {
+                    failed = Some(format!("a line of the dump is longer than {} MB", MAX_LINE >> 20));
+                    break 'read;
+                }
+                if d.ends {
+                    let (l, b, m) = joined(&carry);
+                    (lines, bad) = (lines + l, bad + b);
+                    m.map(&mut each);
+                    carry = d.tail;
+                }
+                each(d.mapped);
                 next += 1;
                 advanced = true;
             }
@@ -633,6 +914,15 @@ pub fn read(input: impl Read + Send, threads: usize, mut each: impl FnMut(Event)
                 cv.notify_all();
             }
         }
+        if let Some(e) = failed {
+            // the reader may be waiting for room: let it go before waiting for it
+            drop(_stop);
+            let _ = reader.join();
+            return Err(std::io::Error::other(e));
+        }
+        let (l, b, m) = joined(&carry);
+        (lines, bad) = (lines + l, bad + b);
+        m.map(&mut each);
         reader.join().expect("the reading thread")?;
         Ok((lines, bad))
     })

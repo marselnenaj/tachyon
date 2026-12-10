@@ -6,7 +6,7 @@ Tachyon compiles one read-only `.idx` shard per country (plus an optional `world
 
 | Source | Best for | Build speed & RAM | Ranking quality | External dependency |
 | --- | --- | --- | --- | --- |
-| **Photon JSON dump** (`--dump`) | Planet or country builds with Wikipedia importance | Planet: ~22 min, <= 5.6 GB RAM | Best (includes Nominatim address hierarchy + Wikipedia importance) | Weekly GraphHopper dump |
+| **Photon JSON dump** (`--dump`) | Planet or country builds with Wikipedia importance | Planet: ~7 min on 32 threads (multi-frame input), ~31 GB RAM | Best (includes Nominatim address hierarchy + Wikipedia importance) | Weekly GraphHopper dump |
 | **Raw `.osm.pbf`** (`--pbf`) | Independent builds straight from OSM extracts | Country: seconds to minutes | Good (tag-based importance; no Wikipedia link counts) | Geofabrik or OSM planet `.pbf` |
 | **Address register** (`--register-at`) | Maximum house-number completeness (Austria) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open BEV CSV download (CC BY 4.0) |
 | **CSV/TSV table** (`--txt`) | Your own place or address table, or any register already exported as delimited text | 1M rows: ~4 s, ~0.5 GB RAM (release) | As good as the table (importance from a column) | None |
@@ -19,12 +19,25 @@ countries, refreshed weekly. Every object already has its address worked out (to
 postcode) and Nominatim's importance from Wikipedia.
 
 ```sh
-zstd -dc photon-dump-planet-1.0-latest.jsonl.zst | tachyon build --dump - --out shards --world
+tachyon build --dump photon-dump-planet-1.0-latest.jsonl.zst --out shards --world --threads 30
 ```
 
-The dump is read as a stream on several threads. Memory holds one country at a time; when the country changes,
-its shard is written and its memory given back. The planet took 20 minutes and at most 5.6 GB of memory on a
-desktop machine. `--only at,de,ch` builds a few countries from a larger dump,
+`--dump` takes a plain or zstd-compressed dump, or `-` for stdin. The reading threads (`--threads`, default 4)
+parse the dump in blocks and number each block's texts, place tuples and classes themselves; each country's
+builder then takes the blocks in dump order, so a shard is the same whatever the thread count. Each country is
+built on a thread of its own and written while the next ones are read, a few at a time.
+
+A dump of many zstd frames, as `pzstd` writes it, is decompressed on the reading threads too. GraphHopper's dump
+is one frame, which one core decompresses at about 1 GB of text a second; recompressing it once removes that
+limit:
+
+```sh
+zstd -dc photon-dump-planet-1.0-latest.jsonl.zst | pzstd -p 16 -3 -c > planet.pz.zst
+tachyon build --dump planet.pz.zst --out shards --world --threads 30
+```
+
+From the multi-frame file the planet took about 7 minutes and at most 31 GB of memory on a 32-thread machine
+(from the single-frame file it takes at least the 12 minutes one core needs to decompress it). `--only at,de,ch` builds a few countries from a larger dump,
 `--world` also writes `world.idx` with every country, state, city and town and the best known objects.
 
 This is the same data a Photon server runs on, which makes it the fair source for comparing the two.
