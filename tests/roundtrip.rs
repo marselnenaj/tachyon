@@ -687,3 +687,109 @@ fn poi_preserves_address_type_and_layer_filter() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reverse_finds_long_street_along_its_whole_length() {
+    // issue #18: a street merged from many OSM ways kept only the first 16 line pieces in dump
+    // order, so /reverse missed the street everywhere its dropped pieces ran
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-rev-long-street", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::country_langs("at"));
+    let (lon0, lat0) = (16.41362f64, 48.17258f64);
+    // 80 pieces of 30 m ending at the query point: the pieces near it come last in dump order,
+    // exactly the ones the old 16-line cap dropped
+    for s in 0..80u32 {
+        let ax = lon0 - (s as f64) * 0.00040;
+        let (bx, by) = (ax + 0.00040, lat0 + 0.00002);
+        let pt = |x: f64, y: f64| ((x * 1e5).round() as i32, (y * 1e5).round() as i32);
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Langegasse".into()],
+            postcode: "1110".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: ax,
+            lat: lat0,
+            importance: 0.2,
+            osm_type: b'W',
+            osm_id: 1000 + s as u64,
+            lines: vec![vec![pt(ax, lat0), pt(bx, by)]],
+            ..Default::default()
+        });
+    }
+    // a POI west of the street so the shard's grid origin covers its whole length
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "cafe".into(),
+        names: vec!["Westend Cafe".into()],
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: lon0 - 0.035,
+        lat: lat0,
+        importance: 0.1,
+        osm_type: b'N',
+        osm_id: 9999,
+        ..Default::default()
+    });
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let name = |h: &tachyon::search::Hit| w.shards[h.shard as usize].strs().string(w.shards[h.shard as usize].ent(h.ent).name);
+    for (lon, label) in [(lon0, "east end"), (lon0 - 0.016, "middle"), (lon0 - 0.031, "west end")] {
+        let hits = w.reverse(lon, lat0, 5, 0.5);
+        let names: Vec<String> = hits.iter().map(name).collect();
+        assert!(names.iter().any(|n| n == "Langegasse"), "street must be found at its {label}, got {names:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reverse_finds_side_arm_of_a_street_within_one_cell() {
+    // a street of 100 pieces all in one grid cell, 95 on a long arm and 5 on a short side arm that
+    // comes last in dump order: picking lines in dump order would keep none for the side arm
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-rev-side-arm", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::country_langs("at"));
+    let (lon0, lat0) = (16.41362f64, 48.17258f64);
+    let pt = |x: f64, y: f64| ((x * 1e5).round() as i32, (y * 1e5).round() as i32);
+    let mut add = |b: &mut Builder, ax: f64, id: u64| {
+        let bx = ax + 0.00004;
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Ugasse".into()],
+            postcode: "1110".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: ax,
+            lat: lat0,
+            importance: 0.2,
+            osm_type: b'W',
+            osm_id: id,
+            lines: vec![vec![pt(ax, lat0), pt(bx, lat0)]],
+            ..Default::default()
+        });
+    };
+    for s in 0..95u32 {
+        add(&mut b, lon0 - (s as f64) * 0.00004, 1000 + s as u64);
+    }
+    for s in 0..5u32 {
+        add(&mut b, lon0 + 0.004 + (s as f64) * 0.00004, 2000 + s as u64);
+    }
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let f = tachyon::world::Filter::parse(&[], &["street"]);
+    let hits = w.reverse_filtered(lon0 + 0.0042, lat0, 5, 0.1, Some(&f));
+    let names: Vec<String> = hits
+        .iter()
+        .map(|h| w.shards[h.shard as usize].strs().string(w.shards[h.shard as usize].ent(h.ent).name))
+        .collect();
+    assert!(names.iter().any(|n| n == "Ugasse"), "the side arm must keep lines of its own, got {names:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

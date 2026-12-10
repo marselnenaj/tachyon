@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.10 (2026-12-10)
+
+Street geometry that covers the whole street, so `/reverse` with `layer=street` finds long streets everywhere along their length. Fixes the remaining case of #18 after v0.1.8's in-search filtering. Thanks to @devskale (#17, #18).
+
+### Fixes
+- **Street polylines cover the whole street (#18):** `tachyon build` merged a street from up to hundreds of OSM ways but kept only the first 16 line pieces in dump order, so a long street's stored geometry ended somewhere in the middle and `/reverse` could not find the street beyond that point (its stored lines were kilometres away). The build now keeps every piece and, when a street has more than 64 lines (the reader's limit), picks them round-robin from buckets by grid cell and 8 bands within the cell, the smallest buckets first. No part of a street, not even a side arm or a U-turn within one cell, loses its lines to a denser part. Per dump entry up to 16 line pieces (was 8) are taken, each simplified to at most 64 points (was 32).
+- **Shard rebuild required.** This is a build-time change; the server code is unchanged. Existing shards keep working and show v0.1.8 behaviour.
+
+### Before vs after (`v0.1.9` vs `v0.1.10`, release build, `at.idx` rebuilt from the same dump)
+
+Points sampled on the original OSM geometry of the merged streets; a point counts as covered when `/reverse?layer=street&radius=0.5&limit=50` returns the street from there.
+
+| Metric | `v0.1.9` | `v0.1.10` | Delta |
+| --- | ---: | ---: | ---: |
+| **Austria's 5 longest streets** (858 points) | 813 found, **45 blind** | **858 found, 0 blind** | **-100 % blind points** |
+| **Vienna, all 213 streets with 20+ pieces** (2,669 points) | 2,424 found, **242 blind (9.1 %)** | **2,669 found, 0 blind** | **-100 % blind points** |
+| **Streets with 17 to 64 stored lines** | 0 | 3,382 | coverage gained |
+| **Shard size** (`at.idx`) | 100.16 MB | 100.52 MB | +0.36 % |
+| **Build peak RSS** | 568 MB | 583 MB | +3 % |
+| **`at-reverse-8` accuracy** | 314/434, MRR 0.8091 | 316/434, MRR 0.8145 | +2 found, no regression |
+| **`at-view-8` forward accuracy** | 1351/1437, MRR 0.9542 | 1351/1437, MRR 0.9542 | unchanged |
+| **Build reproducibility** (3 builds incl. `--threads 1`) | byte-identical | byte-identical | unchanged |
+
+Grillgasse 22, Wien (`layer=street`, `limit=50`, `radius=0.5`): 36 unique streets without Simmeringer Hauptstraße in v0.1.9, 37 with it in v0.1.10. Twelve Vienna points: +1 to +2 streets at six of them (Hadikgasse, Favoritenstraße, Heiligenstädter Straße, Laaer-Berg-Straße, Lainzer Straße), identical at the other six; every street Photon returns is among them.
+
 ## 0.1.9 (2026-12-10)
 
 Preserved `address_type` for non-place, non-street features (fixing postcode centres being classified as `type=house` instead of `type=other` and excluded by `layer=other`), Homebrew tap installation, and resumable planet downloads for the prebuilt shard workflow. Thanks to @heldchen (Thomas, #20).
