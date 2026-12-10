@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- **Delimited text tables as a build source (`--txt`):** `tachyon build --txt <file> --cc <code> --out <dir>` reads a delimited table (comma, tab or semicolon; `.tsv`/`.tab` forces tab, otherwise the first line is sniffed; `--txt-separator` forces it, `-` reads stdin) with a header row and turns one row into one place. `--txt-mapping map.json` renames header columns (a flat JSON object, `{"straße": "street"}`) without ever changing values in the table. Named columns map onto the place model (`name`, `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `locality`, `lat`, `lon`, `importance`, `kind`, `type`, `key`/`value`, translated `name_de`/`name_fr`/`name_it`/`name_en`); unknown columns are ignored. Address rows become house entries, named addresses also named objects, and `--register-at` can be combined for Austria. Quoted fields may contain the delimiter and newlines (unbalanced quoting is an error, not a silently dropped record). Rows without a usable coordinate, or with nothing to index, are counted as skipped and the summary names each reason; a table without a coordinate column is refused. `--dump`, `--pbf` and `--txt` cannot be combined - the build says so instead of silently ignoring one. The table must be UTF-8; another encoding is reported with its line and a conversion hint.
+
+### Fixes
+- **Delimited text tables (follow-up audit):** a row with a house number but no street is skipped instead of being counted; `type` is read case-insensitively; a non-finite `importance` falls back to the default instead of ranking first; a lone CR in a quoted field is kept and counted as a control character; mapping collisions resolve deterministically and an unknown target warns; an unreadable table exits cleanly, and `--txt-separator`/`--txt-mapping` warn when given without `--txt`.
+
 ## 0.1.12 (2026-12-10)
 
 In-search filtering for `/api` and `/structured` (+79 % faster filtered forward search and no more post-filter truncation), zero-allocation `photon_json` and `keeps`, thread-local `/reverse` scratch (+10 % to +24 % faster `/reverse`), `bbox` whitespace/inversion validation, and street polylines for direct `--pbf` builds.

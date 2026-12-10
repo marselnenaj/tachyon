@@ -1,8 +1,10 @@
-//! A small town built into a shard and searched: the whole way from a dump to an answer.
+//! A small town built into a shard and searched: the whole way from a dump or a delimited text
+//! table to an answer.
+use std::collections::HashMap;
 use tachyon::build::Builder;
 use tachyon::search::Query;
 use tachyon::world::World;
-use tachyon::{dump, text};
+use tachyon::{dump, text, txt};
 
 const DUMP: &str = r#"{"type":"NominatimDumpFile","content":{"version":"0.1.0","generator":"test","data_timestamp":"2026-01-01T00:00:00+00:00","features":{"sorted_by_country":true}}}
 {"type":"CountryInfo","content":[{"country_code":"at","name":{"name":"Österreich","name:en":"Austria"}},{"country_code":"gr","name":{"name":"Ελλάς","name:en":"Greece"}},{"country_code":"jp","name":{"name":"日本","name:en":"Japan"}}]}
@@ -974,4 +976,48 @@ fn in_search_filter_finds_lower_importance_pois_under_common_word() {
     assert_eq!(j["features"][0]["properties"]["osm_value"], "cafe");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One country shard built from a delimited text table, opened as a world. The caller removes the
+/// directory at its end, as the neighbouring tests do.
+fn world_from_text(name: &str, table: &str, delimiter: Option<u8>, mapping: &HashMap<String, String>) -> (World, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::country_langs("at"));
+    txt::read(table.as_bytes(), delimiter, mapping, "at", |p| b.add(&p)).unwrap();
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+    (World::open(&dir).unwrap(), dir)
+}
+
+/// A small town as a TSV table: a city, a street, one of its houses and a POI.
+const TOWN: &str = "name\tstreet\thousenumber\tpostcode\tcity\tdistrict\tlat\tlon\ttype\timportance\tkey\tvalue\n\
+                    Wien\t\t\t1010\tWien\t\t48.20835\t16.37208\tcity\t0.6\tplace\tcity\n\
+                    Mariahilfer Straße\t\t\t1060\tWien\tMariahilf\t48.1985\t16.3530\tstreet\t0.3\thighway\tpedestrian\n\
+                    \tMariahilfer Straße\t120\t1060\tWien\tMariahilf\t48.1961\t16.3401\n\
+                    Apotheke zum Löwen\tThaliastraße\t3\t1160\tWien\tOttakring\t48.2121\t16.3301\tpoi\t0.1\tamenity\tpharmacy\n";
+
+#[test]
+fn text_table_builds_places_streets_and_houses() {
+    let (w, dir) = world_from_text("txt-town", TOWN, None, &HashMap::new());
+    assert_eq!(first(&w, "Wien", WIEN), "Wien");
+    assert_eq!(first(&w, "Mariahilfer Straße", WIEN), "Mariahilfer Straße Wien");
+    assert_eq!(first(&w, "Mariahilfer Straße 120", WIEN), "Mariahilfer Straße 120 Wien");
+    assert!(first(&w, "Apotheke", WIEN).starts_with("Apotheke zum Löwen"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_table_mapping_and_separator() {
+    // Semicolon separated, the street column written in German. Without the mapping the column is
+    // unknown, so the house number has no street and nothing is indexed.
+    let table = "name;Straße;housenumber;lat;lon\n;Hauptstraße;7;48.2;16.3\n";
+    let at = Some((16.3, 48.2));
+    let (plain, plain_dir) = world_from_text("txt-map-plain", table, Some(b';'), &HashMap::new());
+    assert_eq!(first(&plain, "Hauptstraße 7", at), "");
+    let _ = std::fs::remove_dir_all(&plain_dir);
+
+    let mapping: HashMap<String, String> = [("Straße".to_string(), "street".to_string())].into_iter().collect();
+    let (mapped, mapped_dir) = world_from_text("txt-map-mapped", table, Some(b';'), &mapping);
+    assert_eq!(first(&mapped, "Hauptstraße 7", at), "Hauptstraße 7");
+    let _ = std::fs::remove_dir_all(&mapped_dir);
 }
