@@ -685,6 +685,11 @@ pub fn is_zstd(head: &[u8]) -> bool {
     head.len() >= 4 && u32::from_le_bytes(head[..4].try_into().unwrap()) == 0xFD2F_B528
 }
 
+/// The most text a frame may hold once decompressed, and the longest line: a dump's frames hold a few megabytes
+/// and its lines a few kilobytes, so anything far larger is a broken or hostile file, not one to read into memory.
+const MAX_FRAME: usize = 64 << 20;
+const MAX_LINE: usize = 64 << 20;
+
 /// A piece of the dump for a reading thread: whole lines, or a zstd frame whose ends may cut lines.
 pub enum Job {
     Lines(Vec<u8>),
@@ -730,6 +735,9 @@ fn read_blocks(mut rd: impl Read, feed: &mut Feed) -> std::io::Result<()> {
         let mut filled = batch.len();
         // a line longer than a batch makes the batch grow until it ends
         while !eof && (filled < BATCH || !batch[..filled].contains(&b'\n')) {
+            if filled > BATCH + MAX_LINE {
+                return Err(std::io::Error::other(format!("a line of the dump is longer than {} MB", MAX_LINE >> 20)));
+            }
             if batch.len() < filled + (1 << 16) {
                 batch.resize((filled + (1 << 16)).max(BATCH), 0);
             }
@@ -790,7 +798,7 @@ fn run<T: Send>(
     let stop = Arc::new(AtomicBool::new(false));
     let (to_parse, parse_rx) = sync_channel::<(u64, Job)>(threads * 2);
     let parse_rx = Arc::new(Mutex::new(parse_rx));
-    let (to_main, main_rx) = sync_channel::<(u64, Done<T>)>(threads * 2);
+    let (to_main, main_rx) = sync_channel::<(u64, Result<Done<T>, String>)>(threads * 2);
     let map = &map;
     // (on any way out of here, a panic included, the reader stops waiting, so the error ends the build instead of
     // leaving it hanging)
@@ -819,14 +827,25 @@ fn run<T: Send>(
                     let done = match job {
                         Job::Lines(text) => {
                             let (lines, bad) = parse_lines(&text, &mut out);
-                            Done { head: Vec::new(), ends: false, mapped: map(out), tail: Vec::new(), lines, bad }
+                            Ok(Done { head: Vec::new(), ends: false, mapped: map(out), tail: Vec::new(), lines, bad })
                         }
                         Job::Frame(z) => {
-                            let text = match zstd::stream::decode_all(&z[..]) {
-                                Ok(t) => t,
-                                Err(e) => panic!("a zstd frame of the dump: {e}"),
+                            // (decompressed through a bounded reader: a small frame may expand to any size)
+                            let mut text = Vec::new();
+                            let read = zstd::stream::read::Decoder::with_buffer(&z[..])
+                                .and_then(|d| d.take(MAX_FRAME as u64 + 1).read_to_end(&mut text));
+                            let failed = match read {
+                                Err(e) => Some(format!("a zstd frame of the dump: {e}")),
+                                Ok(_) if text.len() > MAX_FRAME => {
+                                    Some(format!("a zstd frame of the dump holds more than {} MB", MAX_FRAME >> 20))
+                                }
+                                Ok(_) => None,
                             };
-                            match (text.iter().position(|&b| b == b'\n'), text.iter().rposition(|&b| b == b'\n')) {
+                            if let Some(e) = failed {
+                                let _ = tx.send((seq, Err(e)));
+                                return;
+                            }
+                            Ok(match (text.iter().position(|&b| b == b'\n'), text.iter().rposition(|&b| b == b'\n')) {
                                 (Some(i), Some(j)) => {
                                     let (lines, bad) = parse_lines(&text[i + 1..=j], &mut out);
                                     Done {
@@ -839,7 +858,7 @@ fn run<T: Send>(
                                     }
                                 }
                                 _ => Done { head: text, ends: false, mapped: map(out), tail: Vec::new(), lines: 0, bad: 0 },
-                            }
+                            })
                         }
                     };
                     if tx.send((seq, done)).is_err() {
@@ -858,13 +877,24 @@ fn run<T: Send>(
             let (l, b) = parse_lines(text, &mut out);
             (l, b, (l > 0).then(|| map(out)))
         };
-        for (seq, done) in main_rx {
-            waiting.insert(seq, done);
+        let mut failed = None;
+        'read: for (seq, done) in main_rx {
+            match done {
+                Ok(d) => waiting.insert(seq, d),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
             let mut advanced = false;
             while let Some(d) = waiting.remove(&next) {
                 lines += d.lines;
                 bad += d.bad;
                 carry.extend_from_slice(&d.head);
+                if carry.len() > MAX_LINE {
+                    failed = Some(format!("a line of the dump is longer than {} MB", MAX_LINE >> 20));
+                    break 'read;
+                }
                 if d.ends {
                     let (l, b, m) = joined(&carry);
                     (lines, bad) = (lines + l, bad + b);
@@ -880,6 +910,12 @@ fn run<T: Send>(
                 *mu.lock().unwrap() = next;
                 cv.notify_all();
             }
+        }
+        if let Some(e) = failed {
+            // the reader may be waiting for room: let it go before waiting for it
+            drop(_stop);
+            let _ = reader.join();
+            return Err(std::io::Error::other(e));
         }
         let (l, b, m) = joined(&carry);
         (lines, bad) = (lines + l, bad + b);

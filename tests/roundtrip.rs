@@ -1592,3 +1592,33 @@ fn reads_a_dump_of_many_zstd_frames_like_a_stream() {
         }
     }
 }
+
+/// A pzstd-style file: each frame after a skippable frame.
+fn frames_of(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut z = Vec::new();
+    for part in parts {
+        z.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        z.extend_from_slice(&4u32.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend(zstd::bulk::compress(part, 3).unwrap());
+    }
+    z
+}
+
+#[test]
+fn a_frame_that_expands_too_far_is_an_error_not_a_whole_allocation() {
+    // 65 MB of one byte compress to a few kilobytes
+    let z = frames_of(&[DUMP.as_bytes().to_vec(), vec![b'x'; 65 << 20]]);
+    assert!(z.len() < 1 << 20);
+    for threads in [1, 3] {
+        let err = dump::read_frames(&z, threads, |evs| evs, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("more than 64 MB"), "{err}");
+    }
+}
+
+#[test]
+fn a_line_without_end_across_frames_is_an_error() {
+    let parts: Vec<Vec<u8>> = (0..70).map(|_| vec![b'x'; 1 << 20]).collect();
+    let err = dump::read_frames(&frames_of(&parts), 3, |evs| evs, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("longer than 64 MB"), "{err}");
+}
