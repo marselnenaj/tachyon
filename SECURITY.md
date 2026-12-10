@@ -22,6 +22,7 @@ I aim to acknowledge reports within 48 hours and provide a fix or mitigation pla
 ## Security Model
 
 - **Network surface:** `tachyon serve` binds to `127.0.0.1` by default and is intended to sit behind a reverse proxy or API gateway for TLS, authentication, and per-client rate limiting.
-- **HTTP hardening:** Request lines, header sizes, and methods are strictly bounded (`414`, `431`, `501`), and admission control sheds stale queued requests under overload.
-- **Shard files:** Shard files (`*.idx`) are read-only and memory-mapped. Only serve shards built from trusted data sources; untrusted shard files are outside the threat model for production servers, though parser bugs and panics are still treated as security bugs.
+- **HTTP hardening:** Request lines, header sizes, query parameter counts, filter items, and methods are strictly bounded (`400`, `414`, `431`, `501`), `--cors-origin` is validated against whitespace and control-character injection, and admission control sheds stale queued requests under overload.
+- **Build input hardening:** `--dump` enforces a 64 MB cap per decompressed zstd frame and per input line, `--pbf` bounds blob and header sizes, and `--txt` rejects non-UTF-8 inputs and unbalanced quotes with explicit line errors.
+- **Shard files:** Shard files (`*.idx`) are read-only, memory-mapped, and validated on open (`Shard::open` verifies section bounds, alignment, metadata lengths, and monotonic offset tables). Only serve shards built from trusted data sources; untrusted shard files are outside the threat model for production servers, though parser bugs and panics are still treated as security bugs.
 - **Privacy:** Tachyon logs no search text, coordinates, or client IP addresses.

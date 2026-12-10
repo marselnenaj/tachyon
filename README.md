@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/img/banner.webp" alt="Tachyon: a world geocoder in one 2 MB Rust binary" width="100%"></p>
+<p align="center"><img src="docs/img/banner.webp" alt="Tachyon: a world geocoder in a single Rust binary" width="100%"></p>
 
 # Tachyon
 
@@ -111,7 +111,7 @@ tachyon query --data shards --at 16.37,48.21 Mariahilfer Str 120
 
 ### Docker (standalone)
 
-A prebuilt image for `linux/amd64` and `linux/arm64` is published to [`ghcr.io/marselnenaj/tachyon`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon): `latest` follows `main`, and each release tag `vX.Y.Z` is published as `X.Y.Z` and `X.Y`. The image holds only the static binary (about 2.2 MB, `FROM scratch`) and runs as user `65534`.
+A prebuilt image for `linux/amd64` and `linux/arm64` is published to [`ghcr.io/marselnenaj/tachyon`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon): `latest` follows `main`, and each release tag `vX.Y.Z` is published as `X.Y.Z` and `X.Y`. The image holds only the static binary (about 2.6 MB, `FROM scratch`) and runs as user `65534`.
 
 ```sh
 docker pull ghcr.io/marselnenaj/tachyon
@@ -157,7 +157,7 @@ tachyon build --pbf austria-latest.osm.pbf --cc at --out shards
 5. **Simplified street polylines.** Streets store compact polylines indexed across grid cells for accurate, sub-millisecond `/reverse` lookups along long roads.
 6. **Zero-downtime hot-swap.** Drop fresh `.idx` files into `--data`. Tachyon detects changes within 30 seconds, warms only the new shards within available headroom, and swaps them in atomically without a restart.
 
-Supported query types include abbreviations (`Mariahilfer Str 120`, `350 N State St`, `350 NW Glisan St`), compound and half-hyphenated words (`mariahilferstrasse`, `Maria Theresienstraße`, `Franz Josefskai`), spaced house-number letters (`Mariahilfer Str 12 a`), live prefixes (`stephansp`), typos (`Innsbruk`), German phonetics (`Daliastraße`), house number ranges (`Hauptstraße 14`), POI categories (`Apotheke`, `pharmacy`), cross-script transliteration (`athina`, `beograd`) and Japanese block addresses (`丸の内1-9-1`, `東京タ`).
+Supported query types include abbreviations (`Mariahilfer Str 120`, `350 N State St`, `350 NW Glisan St`), compound and half-hyphenated words (`mariahilferstrasse`, `Maria Theresienstraße`, `Franz Josefskai`), spaced house-number letters (`Mariahilfer Str 12 a`), lettered and locality-qualified postcodes (`SW1A 1AA`, `1012 AB`, `9490 Vaduz`), global landmarks without a map position (`Eiffel Tower`, `Colosseum`, `Central Park`), live prefixes (`stephansp`), typos (`Innsbruk`, `Lisbn`), German phonetics (`Daliastraße`), house number ranges (`Hauptstraße 14`), POI categories (`Apotheke`, `pharmacy`), cross-script transliteration (`athina`, `beograd`) and Japanese block addresses (`丸の内1-9-1`, `東京タ`). House-number hits preserve OpenStreetMap `osm_type` and `osm_id` alongside places, streets and POIs.
 
 Full binary specification: [docs/format.md](docs/format.md). Data sources and build pipeline: [docs/pipeline.md](docs/pipeline.md).
 
@@ -208,7 +208,7 @@ Point any existing Photon client at Tachyon without changing request or response
 
 ## Where Photon is still ahead
 
-- **Three small sealed subcategories:** Germany complete addresses (400 vs 397 of 400), Austria streets without a map position (398 vs 390) and Austria objects on the map (396 vs 386). Greece and Japan are ahead or level in every category.
+- **Three small sealed subcategories (v0.1.0 comparative run):** Germany complete addresses (400 vs 397 of 400), Austria streets without a map position (398 vs 390) and Austria objects on the map (396 vs 386). Greece and Japan are ahead or level in every category, and post-launch releases in [CHANGELOG.md](CHANGELOG.md) further improved Austria and Germany sealed accuracy (+7 and +14 net).
 - **Austrian reverse house-level precision:** 91 vs 77 of 110 (Tachyon leads Greece houses 62 vs 59 and leads overall reverse accuracy by +14 to +19 points).
 - **Continuous minute-by-minute updates:** Photon follows OpenStreetMap continuously through Nominatim. Tachyon rebuilds country shards from fresh exports and hot-swaps them live without a restart.
 - **Production tenure:** Photon has been battle-tested in production for years. Tachyon is young (`0.1.x`).

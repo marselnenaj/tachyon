@@ -133,7 +133,7 @@ Tachyon does not perform incremental in-place writes. Instead, rebuild one count
 **Option 1: swap a single country shard atomically**
 
 ```sh
-zstd -dc photon-dump-austria-1.0-latest.jsonl.zst | tachyon build --dump - --out /var/lib/geocoder/staging
+tachyon build --dump photon-dump-austria-1.0-latest.jsonl.zst --out /var/lib/geocoder/staging
 mv /var/lib/geocoder/staging/at.idx /var/lib/geocoder/world/at.idx
 ```
 
@@ -141,7 +141,7 @@ mv /var/lib/geocoder/staging/at.idx /var/lib/geocoder/world/at.idx
 
 ```sh
 # Point tachyon serve at --data /var/lib/geocoder/current
-zstd -dc photon-dump-planet-1.0-latest.jsonl.zst | tachyon build --dump - --out /var/lib/geocoder/world-2026-12-16 --world
+tachyon build --dump photon-dump-planet-1.0-latest.jsonl.zst --out /var/lib/geocoder/world-2026-12-16 --world
 ln -sfn /var/lib/geocoder/world-2026-12-16 /var/lib/geocoder/current.next
 mv -Tf /var/lib/geocoder/current.next /var/lib/geocoder/current
 ```
@@ -150,7 +150,7 @@ Always build into a separate directory on the same filesystem so `mv` is atomic 
 
 ## Prebuilt OCI shards (GHCR)
 
-A weekly GitHub Actions workflow (`.github/workflows/shards.yml`) streams the latest GraphHopper planet dump (plus the Austrian BEV address register for `at.idx`), runs `tachyon build`, and pushes each country shard as an OCI artifact to `ghcr.io/marselnenaj/tachyon/shards`:
+A weekly GitHub Actions workflow (`.github/workflows/shards.yml`) downloads the latest GraphHopper planet dump (resumable, plus the Austrian BEV address register for `at.idx`), runs `tachyon build --dump`, and pushes each country shard as an OCI artifact to `ghcr.io/marselnenaj/tachyon/shards`:
 
 - Per-country tags: `:<cc>` (latest) and `:v3-<cc>` (pinned to shard format `v3`), e.g. `:at`, `:de`, `:ch`, `:us`, `:world`.
 - Catalog tag: `:index` (`shards.json` with all available country codes, byte sizes, `data_date`, and SHA-256 checksums).
