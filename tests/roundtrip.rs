@@ -17,6 +17,8 @@ const DUMP: &str = r#"{"type":"NominatimDumpFile","content":{"version":"0.1.0","
 {"type":"Place","content":[{"object_type":"N","object_id":11,"osm_key":"place","osm_value":"house","address_type":"house","importance":0.0,"housenumber":"40","address":{"street":"Thaliastraße","city":"Wien","suburb":"Neulerchenfeld","state":"Wien"},"postcode":"1160","country_code":"at","centroid":[16.3330,48.2118]}]}
 {"type":"Place","content":[{"object_type":"W","object_id":12,"osm_key":"highway","osm_value":"primary","address_type":"street","importance":0.3,"name":{"name":"Franz-Josefs-Kai"},"address":{"city":"Wien","suburb":"Innere Stadt","state":"Wien"},"postcode":"1010","country_code":"at","centroid":[16.3760,48.2125]}]}
 {"type":"Place","content":[{"object_type":"W","object_id":13,"osm_key":"highway","osm_value":"pedestrian","address_type":"street","importance":0.3,"name":{"name":"Maria-Theresien-Straße"},"address":{"city":"Wien","suburb":"Alsergrund","state":"Wien"},"postcode":"1090","country_code":"at","centroid":[16.3640,48.2155]}]}
+{"type":"Place","content":[{"object_type":"N","object_id":14,"osm_key":"place","osm_value":"house","address_type":"house","importance":0.0,"housenumber":"1600","address":{"street":"Thaliastraße","city":"Wien","suburb":"Ottakring","state":"Wien"},"postcode":"1160","country_code":"at","centroid":[16.3100,48.2125]}]}
+{"type":"Place","content":[{"object_type":"W","object_id":15,"osm_key":"highway","osm_value":"primary","address_type":"street","importance":0.6,"name":{"name":"Mariahilfer Straße"},"address":{"city":"Graz","state":"Steiermark"},"postcode":"8020","country_code":"at","centroid":[15.4310,47.0720]}]}
 {"type":"Place","content":[{"object_type":"N","object_id":7,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.6,"name":{"name":"Graz"},"address":{"state":"Steiermark"},"country_code":"at","centroid":[15.4395,47.0707]}]}
 {"type":"Place","content":[{"object_type":"N","object_id":8,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.7,"name":{"name":"Αθήνα","name:en":"Athens"},"address":{"state":"Αττική"},"country_code":"gr","centroid":[23.7275,37.9838]}]}
 {"type":"Place","content":[{"object_type":"W","object_id":9,"osm_key":"highway","osm_value":"pedestrian","address_type":"street","importance":0.2,"name":{"name":"Ερμού"},"address":{"city":"Αθήνα","state":"Αττική"},"postcode":"105 63","country_code":"gr","centroid":[23.7300,37.9765]}]}
@@ -68,6 +70,35 @@ fn finds_places_streets_and_house_numbers() {
     assert_eq!(first(&w, "Graz", WIEN), "Graz");
     assert_eq!(first(&w, "Mariahilfer Straße", WIEN), "Mariahilfer Straße Wien");
     assert_eq!(first(&w, "Mariahilfer Straße 120", WIEN), "Mariahilfer Straße 120 Wien");
+}
+
+#[test]
+fn an_address_written_out_in_full_leaves_out_the_words_no_entry_has() {
+    let w = world("left-out");
+    // a company's name before the address, a region after it, and both
+    assert_eq!(first(&w, "Kelso Holding, Mariahilfer Straße 120, Wien", WIEN), "Mariahilfer Straße 120 Wien");
+    assert_eq!(first(&w, "Mariahilfer Straße 120, Wien, Ostregion", WIEN), "Mariahilfer Straße 120 Wien");
+    assert_eq!(first(&w, "Kelso Holding, Mariahilfer Straße 120, Wien, Ostregion", WIEN), "Mariahilfer Straße 120 Wien");
+    // with words left out, the postcode must agree: 1060 is the street's, 9999 is another area's
+    assert_eq!(first(&w, "Kelso Holding, Mariahilfer Straße 120, 1060 Wien", WIEN), "Mariahilfer Straße 120 Wien");
+    assert_ne!(first(&w, "Kelso Holding, Mariahilfer Straße 120, 9999 Wien", WIEN), "Mariahilfer Straße 120 Wien");
+    // a number of four digits that is the house number is not a postcode
+    assert_eq!(first(&w, "Kelso Holding, Thaliastraße 1600, Wien", WIEN), "Thaliastraße 1600 Wien");
+    // the street of the postcode's area answers even where a street of the same name elsewhere ranks higher
+    // (here the one in Graz, near the map's centre)
+    let p = Query {
+        q: "Kelso Holding, Mariahilfer Straße, 1060".into(),
+        lon: Some(15.43),
+        lat: Some(47.07),
+        limit: 1,
+        typos: true,
+        ..Default::default()
+    };
+    let hits = w.search(&p);
+    let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    assert_eq!(json["features"][0]["properties"]["postcode"], "1060");
+    // an answer with every word still comes first
+    assert_eq!(first(&w, "Apotheke Thaliastraße 3", WIEN), "Apotheke zum Löwen Thaliastraße 3 Wien");
 }
 
 #[test]

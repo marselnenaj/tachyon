@@ -377,6 +377,36 @@ pub fn normalize_numbers(q: &str) -> String {
     out.into_iter().collect()
 }
 
+/// A UK postcode at a token: the outward code (`G2`, `SW1A`, `CA14`, `W1D`) with the inward code (`2ND`) in the
+/// next token or in the same one. Returns the postcode as `norm_num` gives it, and whether it took the next token.
+fn uk_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
+    fn outward(s: &[u8]) -> bool {
+        let letters = s.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+        (1..=2).contains(&letters)
+            && s.len() > letters
+            && s[letters].is_ascii_digit()
+            && s.len() <= letters + 2
+            && s[letters + 1..].iter().all(|b| b.is_ascii_alphanumeric())
+    }
+    fn inward(s: &[u8]) -> bool {
+        s.len() == 3 && s[0].is_ascii_digit() && s[1].is_ascii_alphabetic() && s[2].is_ascii_alphabetic()
+    }
+    let b = t.as_bytes();
+    if !t.is_ascii() {
+        return None;
+    }
+    if outward(b) {
+        if let Some(n) = next.filter(|n| n.is_ascii() && inward(n.as_bytes())) {
+            return Some((crate::build::norm_num(&format!("{t}{n}")), true));
+        }
+        return None;
+    }
+    if b.len() >= 5 && b.len() <= 7 && outward(&b[..b.len() - 3]) && inward(&b[b.len() - 3..]) {
+        return Some((crate::build::norm_num(t), false));
+    }
+    None
+}
+
 /// Splits a query into its text and its house numbers. A house number stands alone (`12`, `12a`, `12 a`, `4/2`,
 /// `12-14`) or closes a run of Chinese or Japanese characters (`丸の内1-9-1`); a number inside a word or a name
 /// stays text.
@@ -387,9 +417,23 @@ pub fn parse(q: &str) -> Parsed {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         let mut attach_letter = false;
         let mut seg_has_text = false;
+        let mut skip_next = false;
         for (idx, &raw) in tokens.iter().enumerate() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             let t = raw.trim_matches(|c: char| !c.is_alphanumeric());
             if t.is_empty() {
+                attach_letter = false;
+                continue;
+            }
+            // A UK postcode ("G2 2ND", "SW1A 2AA", "G22ND") is a postcode, not a word: its outward code starts
+            // with a letter, and as a word it is in no entry, so no address that holds it would match.
+            let next = tokens.get(idx + 1).map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()));
+            if let Some(pc) = uk_postcode(t, next) {
+                skip_next = pc.1;
+                out.nums.push((pc.0, 0));
                 attach_letter = false;
                 continue;
             }
@@ -776,6 +820,22 @@ pub fn word_distance(a: &str, b: &str, max: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parses_uk_postcodes() {
+        let p = parse("227 West George Street, G2 2ND Glasgow");
+        assert_eq!(p.nums, vec![("227".to_string(), 3), ("g22nd".to_string(), 0)]);
+        assert_eq!(words(&p.text, EN), vec!["west", "george", "st", "glasgow"]);
+        let p = parse("10 Downing Street, London SW1A 2AA");
+        assert_eq!(p.nums, vec![("10".to_string(), 2), ("sw1a2aa".to_string(), 0)]);
+        let p = parse("3 Oxford Street, CA14 2AL Workington");
+        assert_eq!(p.nums, vec![("3".to_string(), 1), ("ca142al".to_string(), 0)]);
+        let p = parse("Kenmure Drive, G642RQ Glasgow");
+        assert_eq!(p.nums, vec![("g642rq".to_string(), 0)]);
+        // an outward code alone, or a word of that shape, stays text
+        let p = parse("A1 Road, Newark");
+        assert!(p.nums.is_empty());
+    }
+
     #[test]
     fn parses_numbers() {
         let p = parse("Mariahilfer Straße 120, Wien");

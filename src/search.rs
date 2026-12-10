@@ -670,13 +670,13 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         // Most queries are spelled right. From two words on, the words are first taken as typed; only when no
         // entry has all of them are typos and sounds tried.
         if words.len() >= 2 && p.typos {
-            let (mut hits, full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, false, true, sc, memo);
+            let (mut hits, full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
             if full {
                 if nums.is_empty() && should_merge_full_split(s, &words, &hits, s.meta.langs) {
                     if let Some((sw, smask)) =
                         split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, SplitMode::Exact)
                     {
-                        let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, sc, memo);
+                        let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                         if sfull && !shits.is_empty() {
                             merge_split_hits(&mut hits, shits, p.limit);
                         }
@@ -690,19 +690,19 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
             if let Some((sw, smask)) =
                 split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, SplitMode::Exact)
             {
-                let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, sc, memo);
+                let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                 if sfull {
                     return (shits, true, true);
                 }
             }
         }
-        let (mut hits, mut full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, p.typos, false, sc, memo);
+        let (mut hits, mut full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, p.typos, false, None, sc, memo);
         if words.len() >= 2 {
             if full && !p.typos && nums.is_empty() && should_merge_full_split(s, &words, &hits, s.meta.langs) {
                 if let Some((sw, smask)) =
                     split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, SplitMode::Exact)
                 {
-                    let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, false, false, sc, memo);
+                    let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, false, false, None, sc, memo);
                     if sfull && !shits.is_empty() {
                         merge_split_hits(&mut hits, shits, p.limit);
                     }
@@ -710,7 +710,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
             } else if !full {
                 let mode = if !p.typos { SplitMode::Exact } else { SplitMode::UnknownOnly };
                 if let Some((sw, smask)) = split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, mode) {
-                    let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, p.typos, false, sc, memo);
+                    let (shits, sfull) = run(s, shard, p, &sw, &nums, smask, last_text, p.typos, false, None, sc, memo);
                     if sfull {
                         return (shits, true, !p.typos);
                     }
@@ -721,8 +721,107 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
                 }
             }
         }
+        if !full && !nums.is_empty() && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
+            let partial = without_words(s, shard, p, &words, &nums, after_comma_mask, last_text, sc, memo);
+            if !partial.is_empty() {
+                return (partial, false, false);
+            }
+        }
         (hits, full, full && !p.typos && words.len() >= 2)
     })
+}
+
+// An address written out in full often holds words that no entry shares: a company's or a building's name before
+// it ("Kelso House, 11 Burnett Street"), a county or a region after it ("West Yorkshire", "Îledefrance"). When no
+// entry has every word, the entries with all but a few of them answer, each word left out costing
+// `LEFT_OUT_PENALTY`, so an answer with every word still comes first wherever one exists. At most half the words
+// are left out: a lone word of a foreign address ("Avinguda Picasso, Palma") names no address of this shard. Only a
+// query with a number (a house number, a postcode) is an address: a miss of plain words costs no more searches.
+// A partial answer (`run` with `partial`) may lack a kept word as any answer may, at the same cost and within the
+// same half, and lies in the area of the query's postcode when it has one: with words left out, the postcode is
+// what still ties it to the address.
+const MIN_WORDS_TO_LEAVE_OUT: usize = 3;
+const MAX_LEFT_OUT: usize = 3;
+const MAX_LEFT_OUT_WORDS: usize = 16;
+const MAX_LEFT_OUT_RUNS: usize = 32;
+// (the candidates that the searches of one fallback score together: an address of rare words scores a few hundred
+// a search and never reaches it, a query of common words stops after a few searches)
+const MAX_LEFT_OUT_CANDIDATES: usize = 4 * MAX_CANDIDATES;
+const LEFT_OUT_PENALTY: f32 = 0.4;
+
+/// The best entries that have every word of the query but a few: the words that no entry has, and then the
+/// fewest others that let an entry have the rest (at most `MAX_LEFT_OUT` of them, in at most `MAX_LEFT_OUT_RUNS`
+/// searches, scoring at most `MAX_LEFT_OUT_CANDIDATES` candidates). Empty when no such set of words has an entry.
+#[allow(clippy::too_many_arguments)]
+fn without_words(
+    s: &Shard,
+    shard: u16,
+    p: &Query,
+    words: &[&str],
+    nums: &[(String, usize)],
+    after_comma_mask: u32,
+    last_text: bool,
+    sc: &mut Scratch,
+    memo: Option<&Memo>,
+) -> Vec<Hit> {
+    let n = words.len();
+    if n > MAX_LEFT_OUT_WORDS {
+        return Vec::new();
+    }
+    let dict = s.dict();
+    let prefix_at = |i: usize| last_text && i == n - 1;
+    let (unknown, known): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !word_in_dict(dict, words[i], prefix_at(i)));
+    let (mut runs, mut scored) = (0, 0);
+    for extra in 0..=MAX_LEFT_OUT {
+        let out = unknown.len() + extra;
+        if out == 0 || 2 * out > n || extra > known.len() {
+            continue;
+        }
+        let mut found: Vec<Hit> = Vec::new();
+        // each set of `extra` known words, the first ones first: a name before the address is the likeliest
+        let mut pick: Vec<usize> = (0..extra).collect();
+        loop {
+            if runs == MAX_LEFT_OUT_RUNS || scored >= MAX_LEFT_OUT_CANDIDATES {
+                return found;
+            }
+            runs += 1;
+            let left_out = |i: usize| unknown.contains(&i) || pick.iter().any(|&k| known[k] == i);
+            let mut kept: Vec<&str> = Vec::with_capacity(n - out);
+            let mut mask = 0u32;
+            for (i, w) in words.iter().enumerate().filter(|(i, _)| !left_out(*i)) {
+                if i < 32 && after_comma_mask & (1 << i) != 0 && kept.len() < 32 {
+                    mask |= 1 << kept.len();
+                }
+                kept.push(w);
+            }
+            let spare = n / 2 - out;
+            let (hits, _) = run(s, shard, p, &kept, nums, mask, last_text && !left_out(n - 1), false, true, Some(spare), sc, memo);
+            scored += sc.cands.len();
+            if !hits.is_empty() {
+                let penalised = hits.into_iter().map(|mut h| {
+                    h.score -= LEFT_OUT_PENALTY * out as f32;
+                    h
+                });
+                merge_split_hits(&mut found, penalised.collect(), p.limit);
+            }
+            // the next set of `extra` known words, in lexicographic order
+            let mut i = extra;
+            while i > 0 && pick[i - 1] == known.len() - extra + i - 1 {
+                i -= 1;
+            }
+            if i == 0 {
+                break;
+            }
+            pick[i - 1] += 1;
+            for j in i..extra {
+                pick[j] = pick[j - 1] + 1;
+            }
+        }
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -736,6 +835,7 @@ fn run(
     last_text: bool,
     typos: bool,
     speculative_exact: bool,
+    partial: Option<usize>,
     sc: &mut Scratch,
     memo: Option<&Memo>,
 ) -> (Vec<Hit>, bool) {
@@ -1291,7 +1391,7 @@ fn run(
             }
         }
         let unmatched = best[..nt].iter().filter(|&&b| b <= 0.0).count();
-        if unmatched > allowed {
+        if unmatched > partial.map_or(allowed, |spare| spare.min(allowed)) {
             continue;
         }
         let kind_town = !kind_hit
@@ -1372,6 +1472,9 @@ fn run(
         let mut num = NONE;
         let (mut hx, mut hy) = (e.x, e.y);
         let mut missing = 0;
+        // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
+        // same first two digits)
+        let (mut area_named, mut in_area) = (false, false);
         // (a postcode is normalised once a query, however many candidates share it)
         let postcode: &str = if e.postcode != NONE && !nums.is_empty() {
             postcodes.entry(e.postcode).or_insert_with(|| norm_num(s.strs().get(e.postcode, &mut buf)))
@@ -1381,8 +1484,31 @@ fn run(
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             let typing = !last_text && k == nums.len() - 1;
+            if digits == 0 {
+                // a UK postcode (`text::parse` gives it no leading digits): a full one names a few dozen houses,
+                // and its district (`EC3R` of `EC3R 7LP`) a few streets, so an entry in another district is
+                // a street of the same name elsewhere ("London Street" W2 for EC3R), however well its house
+                // number matches. Many UK entries carry no postcode: they neither gain nor lose. A house number
+                // is never read from it.
+                area_named = true;
+                if postcode.is_empty() {
+                } else if postcode == q.as_str() {
+                    score += 1.5;
+                    in_area = true;
+                } else if postcode.len() > 3
+                    && q.len() > 3
+                    && postcode.get(..postcode.len() - 3).is_some_and(|d| Some(d) == q.get(..q.len() - 3))
+                {
+                    score += 0.6;
+                    in_area = true;
+                } else {
+                    score -= 1.5;
+                }
+                continue;
+            }
             if !postcode.is_empty() && postcode == q.as_str() {
                 score += 0.3;
+                (area_named, in_area) = (true, true);
                 continue;
             }
             if k < 32 && num_named & (1 << k) != 0 {
@@ -1438,6 +1564,17 @@ fn run(
                 continue;
             }
             missing += 1;
+            // a number of four digits or more that is not the house number is a postcode
+            if digits >= 4 && digits == q.len() {
+                area_named = true;
+                in_area |= postcode.len() >= 2 && postcode.get(..2) == q.get(..2);
+            }
+        }
+        if partial.is_some() {
+            if area_named && !in_area {
+                continue;
+            }
+            score -= LEFT_OUT_PENALTY * unmatched as f32;
         }
         if let Some(b) = p.bbox {
             let (fx, fy) = (hx as f64 / UNIT, hy as f64 / UNIT);
