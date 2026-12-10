@@ -115,7 +115,8 @@ struct Draft {
     imp: f32,
     span: f32,
     osm_id: u64,
-    nums: Vec<(u32, i32, i32)>,
+    /// `(hn_str_id, x_e7, y_e7, packed_osm)`
+    nums: Vec<(u32, i32, i32, u64)>,
     lang_names: Vec<(u8, u32)>,
     lines: Vec<Vec<(i32, i32)>>,
 }
@@ -128,6 +129,7 @@ struct House {
     hn: u32,
     x: i32,
     y: i32,
+    osm: u64,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -255,7 +257,7 @@ impl Builder {
         for (h, lon, lat) in &s.numbers {
             (x, y) = (e7(*lon), e7(*lat));
             if !h.is_empty() {
-                nums.push((self.strs.id(h), x, y));
+                nums.push((self.strs.id(h), x, y, 0));
             }
         }
         self.stats.register_streets += 1;
@@ -333,7 +335,11 @@ impl Builder {
             self.stats.houses_seen += 1;
             let key = self.street_key(&p.street);
             let (street, hn) = (self.strs.id(&p.street), self.strs.id(p.housenumber.trim()));
-            self.houses.push(House { key, street, adm, postcode, hn, x, y });
+            let mut osm = format::pack_osm(p.osm_type, p.osm_id);
+            if osm != 0 && p.kind == Kind::House {
+                osm |= 1u64 << 61;
+            }
+            self.houses.push(House { key, street, adm, postcode, hn, x, y, osm });
         }
         if p.kind == Kind::House || p.names.is_empty() || p.names[0].is_empty() {
             return;
@@ -667,7 +673,7 @@ impl Builder {
             });
             let d = &mut self.drafts[i as usize];
             if d.nums.len() < 30_000 {
-                d.nums.push((h.hn, h.x, h.y));
+                d.nums.push((h.hn, h.x, h.y, h.osm));
             }
         }
         // a number a piece holds is not also on the street it was taken from (a register's street names the same
@@ -722,10 +728,20 @@ impl Builder {
             if d.nums.is_empty() {
                 continue;
             }
-            let mut keyed: Vec<(u32, String, (u32, i32, i32))> =
+            let mut keyed: Vec<(u32, String, (u32, i32, i32, u64))> =
                 d.nums.drain(..).map(|n| (leading(strs.get(n.0)), norm_num(strs.get(n.0)), n)).collect();
             keyed.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
-            keyed.dedup_by(|a, b| a.1 == b.1);
+            keyed.dedup_by(|a, b| {
+                if a.1 == b.1 {
+                    const FROM_HOUSE: u64 = 1u64 << 61;
+                    if a.2.3 != 0 && (b.2.3 == 0 || ((b.2.3 & FROM_HOUSE) == 0 && (a.2.3 & FROM_HOUSE) != 0)) {
+                        b.2.3 = a.2.3;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
             d.nums = keyed.into_iter().map(|k| k.2).collect();
             d.nums.shrink_to_fit();
         }
@@ -1060,7 +1076,7 @@ impl Builder {
             num_at[i] = w.len();
             buf.clear();
             let (mut pn, mut px, mut py) = (0u32, unit(d.x), unit(d.y));
-            for (h, x, y) in &d.nums {
+            for (h, x, y, _) in &d.nums {
                 let h = strs.get(*h);
                 let lead = leading(h);
                 let digits = h.chars().take_while(|c| c.is_ascii_digit()).count();
@@ -1242,8 +1258,8 @@ impl Builder {
                 cells.push((cx << 16 | cy, i as u32));
             };
             push_cell(unit(d.x), unit(d.y), &mut cells);
-            for &(_, hx, hy) in &d.nums {
-                push_cell(hx, hy, &mut cells);
+            for &(_, hx, hy, _) in &d.nums {
+                push_cell(unit(hx), unit(hy), &mut cells);
             }
             for line in &d.lines {
                 for seg in line.windows(2) {
@@ -1439,6 +1455,45 @@ impl Builder {
             }
         }
         w.section(Sec::WordBloom, &bloom)?;
+
+        // per-house-number OpenStreetMap (osm_type, osm_id), per-type zigzag delta-coded, only for streets
+        // that have at least one house number with an OSM identity (optional backwards-compatible section)
+        let mut num_osm_off: Vec<u64> = Vec::new();
+        w.begin(Sec::NumOsmData)?;
+        for (i, d) in drafts.iter().enumerate() {
+            if d.nums.is_empty() || !d.nums.iter().any(|n| format::unpack_osm(n.3).is_some()) {
+                continue;
+            }
+            let at = w.len();
+            if at > u32::MAX as u64 {
+                break;
+            }
+            num_osm_off.push((i as u64) << 32 | at);
+            buf.clear();
+            let mut prev = [0i64; 4];
+            for &(_, _, _, osm) in &d.nums {
+                if let Some((ch, oid)) = format::unpack_osm(osm) {
+                    let t: usize = match ch {
+                        b'N' => 1,
+                        b'W' => 2,
+                        b'R' => 3,
+                        _ => {
+                            buf.push(0);
+                            continue;
+                        }
+                    };
+                    let delta = oid as i64 - prev[t];
+                    prev[t] = oid as i64;
+                    let zz = ((delta << 1) ^ (delta >> 63)) as u64;
+                    put((zz << 2) | (t as u64), &mut buf);
+                } else {
+                    buf.push(0);
+                }
+            }
+            w.write(&buf)?;
+        }
+        w.end();
+        w.section_u64(Sec::NumOsmOff, &num_osm_off)?;
 
         let bytes = w.finish()?;
         std::fs::rename(&tmp, out)?;

@@ -63,8 +63,10 @@ pub enum Sec {
     LangNames,
     WordBloom,
     AdmLangNames,
+    NumOsmOff,
+    NumOsmData,
 }
-const N_SEC: usize = 33;
+const N_SEC: usize = 35;
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Meta {
@@ -119,6 +121,34 @@ pub fn get(b: &[u8], pos: &mut usize) -> u64 {
 pub fn get_signed(b: &[u8], pos: &mut usize) -> i64 {
     let v = get(b, pos);
     ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// Packs `(osm_type, osm_id)` into a `u64` (`0` when absent or out of range).
+#[inline]
+pub fn pack_osm(osm_type: u8, osm_id: u64) -> u64 {
+    if osm_id == 0 || osm_id >= (1u64 << 60) {
+        return 0;
+    }
+    let t: u64 = match osm_type {
+        b'N' => 1,
+        b'W' => 2,
+        b'R' => 3,
+        _ => return 0,
+    };
+    (t << 62) | osm_id
+}
+
+/// Unpacks `(osm_type, osm_id)` stored by `pack_osm` (ignoring any builder flag bits in bits 60..62).
+#[inline]
+pub fn unpack_osm(packed: u64) -> Option<(u8, u64)> {
+    let t = match packed >> 62 {
+        1 => b'N',
+        2 => b'W',
+        3 => b'R',
+        _ => return None,
+    };
+    let id = packed & ((1u64 << 60) - 1);
+    (id > 0).then_some((t, id))
 }
 
 /* ------------------------------------------------------------------------------------------------ writing */
@@ -676,8 +706,8 @@ pub const LEVEL0: [Sec; 18] = [
     Sec::Phon,
     Sec::WordBloom,
 ];
-/// The rest: postings, entries, strings, house numbers, places, the grid, street lines, translated names (level 1).
-pub const LEVEL1: [Sec; 14] = [
+/// The rest: postings, entries, strings, house numbers, places, the grid, street lines, translated names, house OSM IDs (level 1).
+pub const LEVEL1: [Sec; 16] = [
     Sec::PostData,
     Sec::EntData,
     Sec::StrBlocks,
@@ -692,6 +722,8 @@ pub const LEVEL1: [Sec; 14] = [
     Sec::GeomData,
     Sec::LangNames,
     Sec::AdmLangNames,
+    Sec::NumOsmOff,
+    Sec::NumOsmData,
 ];
 
 fn cast<T>(b: &[u8]) -> &[T] {
@@ -716,19 +748,19 @@ impl Shard {
             return Err(format!("{}: not a shard of this version", path.display()));
         }
         let n = u64::from_le_bytes(map[8..16].try_into().unwrap()) as usize;
-        let n_read = n.min(N_SEC);
-        if map.len() < 16 + n_read * 24 {
+        if n > 256 || map.len() < 16 + n * 24 {
             return Err(format!("{}: truncated section table", path.display()));
         }
         let mut sec = [(0usize, 0usize); N_SEC];
-        for i in 0..n_read {
+        for i in 0..n {
             let at = 16 + i * 24;
             let f = |k: usize| u64::from_le_bytes(map[at + k * 8..at + k * 8 + 8].try_into().unwrap()) as usize;
             let (id, off, len) = (f(0), f(1), f(2));
-            if id < N_SEC && off.checked_add(len).is_some_and(|end| end <= map.len()) {
-                sec[id] = (off, len);
-            } else {
+            if !off.checked_add(len).is_some_and(|end| end <= map.len()) {
                 return Err(format!("{}: a section lies outside the file", path.display()));
+            }
+            if id < N_SEC {
+                sec[id] = (off, len);
             }
         }
         for s in [
@@ -747,7 +779,17 @@ impl Shard {
                 return Err(format!("{}: section {:?} not aligned to 4 bytes", path.display(), s));
             }
         }
-        for s in [Sec::DictMask, Sec::DictPairs, Sec::EntBlocks, Sec::Phon, Sec::AdmWords, Sec::GeomOff, Sec::LangNames, Sec::AdmLangNames] {
+        for s in [
+            Sec::DictMask,
+            Sec::DictPairs,
+            Sec::EntBlocks,
+            Sec::Phon,
+            Sec::AdmWords,
+            Sec::GeomOff,
+            Sec::LangNames,
+            Sec::AdmLangNames,
+            Sec::NumOsmOff,
+        ] {
             let (off, len) = sec[s as usize];
             if off % 8 != 0 || len % 8 != 0 {
                 return Err(format!("{}: section {:?} not aligned to 8 bytes", path.display(), s));
@@ -818,6 +860,12 @@ impl Shard {
         for &entry in cast::<u64>(self.s(Sec::GeomOff)) {
             if (entry & 0xffff_ffff) as usize > geom_len {
                 return Err(format!("{}: GeomOff offset out of bounds", path.display()));
+            }
+        }
+        let num_osm_len = self.s(Sec::NumOsmData).len();
+        for &entry in cast::<u64>(self.s(Sec::NumOsmOff)) {
+            if (entry & 0xffff_ffff) as usize > num_osm_len {
+                return Err(format!("{}: NumOsmOff offset out of bounds", path.display()));
             }
         }
         Ok(())
@@ -1083,6 +1131,52 @@ impl Shard {
             true
         });
         out
+    }
+    /// OpenStreetMap `(osm_type, osm_id)` of a street's `num_idx`-th house number, if stored.
+    /// Returns `None` on older shards without `NumOsmData` or for register-only house numbers.
+    pub fn num_osm(&self, id: u32, num_idx: u32) -> Option<(u8, u64)> {
+        let idx: &[u64] = cast(self.s(Sec::NumOsmOff));
+        if idx.is_empty() {
+            return None;
+        }
+        let pos = idx.partition_point(|&v| (v >> 32) < id as u64);
+        let &entry = idx.get(pos)?;
+        if (entry >> 32) as u32 != id {
+            return None;
+        }
+        let data = self.s(Sec::NumOsmData);
+        let mut p = (entry as u32) as usize;
+        if p >= data.len() {
+            return None;
+        }
+        let mut prev = [0i64; 4];
+        for k in 0..=num_idx {
+            if p >= data.len() {
+                return None;
+            }
+            let v = get(data, &mut p);
+            if v == 0 {
+                if k == num_idx {
+                    return None;
+                }
+                continue;
+            }
+            let t = (v & 3) as usize;
+            let zz = v >> 2;
+            let delta = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+            let oid = prev[t].wrapping_add(delta);
+            prev[t] = oid;
+            if k == num_idx {
+                let ch = match t {
+                    1 => b'N',
+                    2 => b'W',
+                    3 => b'R',
+                    _ => return None,
+                };
+                return (oid > 0).then_some((ch, oid as u64));
+            }
+        }
+        None
     }
     /// The entries in the grid cell around a point (in units), most important first.
     pub fn cell(&self, cx: i32, cy: i32, mut each: impl FnMut(u32)) {

@@ -36,7 +36,7 @@ jobs:
   build-and-publish:
     name: Build & publish OCI shards
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     permissions:
       contents: read
       packages: write

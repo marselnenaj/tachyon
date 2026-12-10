@@ -537,7 +537,6 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 st.bad.fetch_add(1, Relaxed);
                 return answer(400, "application/json", r#"{"message":"missing lon or lat"}"#.into());
             };
-            let limit = get("limit").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 50);
             let radius = f("radius").unwrap_or(1.0).clamp(0.01, 5.0);
             let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
@@ -554,6 +553,8 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                     }
                 }
             }
+            let (default_limit, max_limit) = if filter.addresses_only() { (50, 500) } else { (1, 50) };
+            let limit = get("limit").and_then(|v| v.parse().ok()).unwrap_or(default_limit).clamp(1, max_limit);
             let lang = get("lang").unwrap_or("").to_string();
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
             let t = Instant::now();

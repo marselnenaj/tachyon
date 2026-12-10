@@ -74,6 +74,7 @@ All numbers are little-endian. Every section starts on an 8-byte boundary. `Shar
 | Translated names | `name:de`, `name:fr`, `name:it` when different from `name` | sorted 8-byte `(ent_id, lang, str_id)` |
 | Adm lang names | translated `city`/`district`/`county`/`state`/`locality` (`en`, `de`, `fr`, `it`) | sorted 8-byte `(adm_id, field, lang, str_id)` |
 | Word bloom | compact 2-hash Bloom filter of dictionary words and 3-char prefixes (~1.25 bytes/word) for positionless routing | bit array |
+| House OSM ids | optional per-house `(osm_type, osm_id)` for streets with OSM house numbers, read only during JSON formatting | sorted 8-byte `(ent_id << 32 \| off)` + per-type zigzag delta varints |
 
 ### An entry
 

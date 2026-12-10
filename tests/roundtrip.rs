@@ -1052,3 +1052,215 @@ fn text_table_mapping_and_separator() {
     assert_eq!(first(&mapped, "Hauptstraße 7", at), "Hauptstraße 7");
     let _ = std::fs::remove_dir_all(&mapped_dir);
 }
+
+#[test]
+fn reverse_layer_address_returns_all_house_numbers_without_pois_or_keep_cap() {
+    // issue #24: /reverse?layer=address returns every house number within radius (no keep=5 cap,
+    // no 3 km street-centroid guard), excludes POIs/streets, and leaves layer=house unchanged.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-rev-address", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::country_langs("at"));
+    let (lon0, lat0) = (16.41362f64, 48.17258f64);
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Grillgasse".into()],
+        postcode: "1110".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: lon0,
+        lat: lat0,
+        importance: 0.2,
+        osm_type: b'W',
+        osm_id: 100,
+        ..Default::default()
+    });
+    // 20 house numbers within ~60 m on the same street
+    for n in 1..=20u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            housenumber: n.to_string(),
+            street: "Grillgasse".into(),
+            postcode: "1110".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: lon0 + (n as f64) * 0.00003,
+            lat: lat0,
+            osm_type: b'N',
+            osm_id: 1000 + n as u64,
+            ..Default::default()
+        });
+    }
+    // Named POI right at the query point (has address, type=house in Photon)
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "cafe".into(),
+        names: vec!["Cafe Grillgasse".into()],
+        street: "Grillgasse".into(),
+        housenumber: "1".into(),
+        postcode: "1110".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: lon0,
+        lat: lat0,
+        importance: 0.1,
+        osm_type: b'N',
+        osm_id: 9999,
+        atype: "house".into(),
+        ..Default::default()
+    });
+    // A long street whose stored centroid is >4 km away, with a house right next to (lon0, lat0)
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "primary".into(),
+        names: vec!["Simmeringer Hauptstraße".into()],
+        postcode: "1110".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: lon0 + 0.06,
+        lat: lat0,
+        importance: 0.3,
+        osm_type: b'W',
+        osm_id: 200,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        housenumber: "200".into(),
+        street: "Simmeringer Hauptstraße".into(),
+        postcode: "1110".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: lon0 + 0.00010,
+        lat: lat0 + 0.00005,
+        osm_type: b'W',
+        osm_id: 2200,
+        ..Default::default()
+    });
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let f_addr = tachyon::world::Filter::parse(&[], &["address"]);
+    assert!(f_addr.addresses_only());
+    assert!(f_addr.allows_house_number());
+
+    let hits = w.reverse_filtered(lon0, lat0, 500, 0.15, Some(&f_addr));
+    assert_eq!(hits.len(), 21, "expected all 20 Grillgasse houses + 1 far-centroid street house, got {}", hits.len());
+    // Sorted by distance ascending, zero POIs, zero streets, every hit passes keeps()
+    for pair in hits.windows(2) {
+        assert!(pair[0].score <= pair[1].score, "not sorted: {} > {}", pair[0].score, pair[1].score);
+    }
+    let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+    for feat in j["features"].as_array().unwrap() {
+        let p = &feat["properties"];
+        assert_eq!(p["osm_key"], "place");
+        assert_eq!(p["osm_value"], "house");
+        assert_eq!(p["type"], "house");
+        assert!(p.get("name").is_none(), "POI must not appear in layer=address: {p}");
+        assert!(p["housenumber"].is_string());
+    }
+    assert!(hits.iter().all(|h| w.keeps(&f_addr, h)));
+
+    // Existing layer=house still includes the POI and keeps the keep=5 per-street cap unchanged
+    let f_house = tachyon::world::Filter::parse(&[], &["house"]);
+    let house_hits = w.reverse_filtered(lon0, lat0, 50, 0.15, Some(&f_house));
+    let jh: serde_json::Value = serde_json::from_str(&w.photon_json(&house_hits, "de")).unwrap();
+    let feats = jh["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f["properties"]["name"] == "Cafe Grillgasse"));
+    let grill_nums = feats.iter().filter(|f| f["properties"]["name"].is_null() && f["properties"]["street"] == "Grillgasse").count();
+    assert_eq!(grill_nums, 5, "layer=house must keep existing 5-per-street cap");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn house_number_hits_preserve_osm_type_and_osm_id() {
+    // issue #25: house-number hits from both /api and /reverse must preserve osm_type and osm_id
+    // (including N/W/R, negative deltas, register merge, and byte-identical photon_json output).
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-house-osm-id", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("hu", text::country_langs("hu"));
+    // Register street with two houses (no OSM IDs): house 10 also exists in OSM, house 12 is register-only
+    b.add_register_street(tachyon::build::RegisterStreet {
+        names: vec!["Andrássy út".into()],
+        postcode: "1062".into(),
+        city: "Budapest".into(),
+        district: "".into(),
+        cc: "hu".into(),
+        numbers: vec![("10".into(), 19.0600, 47.5030), ("12".into(), 19.0605, 47.5032)],
+    });
+    // OSM houses of types N, W, R (including a POI sharing house 60 before the dedicated Kind::House)
+    for (kind, hn, ot, oid, lon, lat) in [
+        (tachyon::build::Kind::House, "10", b'N', 5_000_000_123u64, 19.0600, 47.5030),
+        (tachyon::build::Kind::House, "20", b'W', 100_000_500u64, 19.0610, 47.5035),
+        (tachyon::build::Kind::House, "22", b'W', 100_000_495u64, 19.0612, 47.5036), // negative delta
+        (tachyon::build::Kind::Poi, "60", b'N', 9_999_999u64, 19.0650, 47.5060),
+        (tachyon::build::Kind::House, "60", b'R', 2_203_495u64, 19.0651, 47.5061),
+    ] {
+        let names = if kind == tachyon::build::Kind::Poi { vec!["Terror Haza".into()] } else { vec![] };
+        b.add(&tachyon::build::Place {
+            kind,
+            key: if kind == tachyon::build::Kind::Poi { "tourism".into() } else { "place".into() },
+            value: if kind == tachyon::build::Kind::Poi { "museum".into() } else { "house".into() },
+            names,
+            housenumber: hn.into(),
+            street: "Andrássy út".into(),
+            postcode: "1062".into(),
+            city: "Budapest".into(),
+            cc: "hu".into(),
+            lon,
+            lat,
+            osm_type: ot,
+            osm_id: oid,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("hu.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    // Forward search: Andrássy út 60 -> R 2203495 (dedicated Kind::House wins over POI)
+    let hits60 = w.search(&Query { q: "andrassy ut 60".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(w.photon_json(&hits60, "en"), w.photon_json_tree(&hits60, "en"));
+    let j60: serde_json::Value = serde_json::from_str(&w.photon_json(&hits60, "en")).unwrap();
+    let p60 = &j60["features"][0]["properties"];
+    assert_eq!(p60["housenumber"], "60");
+    assert_eq!(p60["osm_type"], "R");
+    assert_eq!(p60["osm_id"], 2_203_495);
+
+    // Reverse search (layer=address) returns all 5 house numbers with exact osm_type/osm_id
+    let f_addr = tachyon::world::Filter::parse(&[], &["address"]);
+    let rhits = w.reverse_filtered(19.0610, 47.5035, 50, 1.0, Some(&f_addr));
+    assert_eq!(w.photon_json(&rhits, "en"), w.photon_json_tree(&rhits, "en"));
+    let jr: serde_json::Value = serde_json::from_str(&w.photon_json(&rhits, "en")).unwrap();
+    let by_hn: HashMap<String, (Option<String>, Option<u64>)> = jr["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let p = &f["properties"];
+            (
+                p["housenumber"].as_str().unwrap().to_string(),
+                (
+                    p.get("osm_type").and_then(|v| v.as_str()).map(str::to_string),
+                    p.get("osm_id").and_then(|v| v.as_u64()),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(by_hn.get("10"), Some(&(Some("N".into()), Some(5_000_000_123))));
+    assert_eq!(by_hn.get("12"), Some(&(None, None))); // register-only omits osm_id/osm_type
+    assert_eq!(by_hn.get("20"), Some(&(Some("W".into()), Some(100_000_500))));
+    assert_eq!(by_hn.get("22"), Some(&(Some("W".into()), Some(100_000_495))));
+    assert_eq!(by_hn.get("60"), Some(&(Some("R".into()), Some(2_203_495))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

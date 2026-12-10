@@ -1,12 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.1.13 (2026-12-10)
 
-### Features
-- **Delimited text tables as a build source (`--txt`):** `tachyon build --txt <file> --cc <code> --out <dir>` reads a delimited table (comma, tab or semicolon; `.tsv`/`.tab` forces tab, otherwise the first line is sniffed; `--txt-separator` forces it, `-` reads stdin) with a header row and turns one row into one place. `--txt-mapping map.json` renames header columns (a flat JSON object, `{"straße": "street"}`) without ever changing values in the table. Named columns map onto the place model (`name`, `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `locality`, `lat`, `lon`, `importance`, `kind`, `type`, `key`/`value`, translated `name_de`/`name_fr`/`name_it`/`name_en`); unknown columns are ignored. Address rows become house entries, named addresses also named objects, and `--register-at` can be combined for Austria. Quoted fields may contain the delimiter and newlines (unbalanced quoting is an error, not a silently dropped record). Rows without a usable coordinate, or with nothing to index, are counted as skipped and the summary names each reason; a table without a coordinate column is refused. `--dump`, `--pbf` and `--txt` cannot be combined - the build says so instead of silently ignoring one. The table must be UTF-8; another encoding is reported with its line and a conversion hint.
+Delimited text-table imports (`--txt`), UK postcode parsing and extra-word address fallback, `/reverse?layer=address` (every house number within radius, up to `limit=500`), preserved `osm_type` and `osm_id` on house-number hits, house-number grid-cell indexing fix, and extended 6-hour full-planet GHCR shard builds. Thanks to @tobwen (PR #26), @franklintra (PR #27), @devskale (#24), and @bator (#25).
 
-### Fixes
-- **Delimited text tables (follow-up audit):** a row with a house number but no street is skipped instead of being counted; `type` is read case-insensitively; a non-finite `importance` falls back to the default instead of ranking first; a lone CR in a quoted field is kept and counted as a control character; mapping collisions resolve deterministically and an unknown target warns; an unreadable table exits cleanly, and `--txt-separator`/`--txt-mapping` warn when given without `--txt`.
+### Features and fixes
+- **Delimited text tables as a build source (`--txt`, PR #26):** `tachyon build --txt <file|-> --cc <code> --out <dir>` reads a delimited CSV/TSV/semicolon table with a header row (`.tsv`/`.tab` forces tab, otherwise sniffed from the first line; `--txt-separator` overrides; `--txt-mapping map.json` remaps header columns without changing values). Supports `name`, `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `locality`, `lat`, `lon`, `importance`, `kind`, `type`, `key`/`value`, and `name_de`/`name_fr`/`name_it`/`name_en`, plus RFC 4180 quoting, UTF-8 validation with line numbers, skipped-row summaries, and `--register-at` composition.
+- **UK postcodes and extra-word address fallback (PR #27):** Recognises split UK postcodes (such as `SW1A 1AA`) and adds a bounded fallback when an address query contains extra trailing words beyond the indexed street/place tokens.
+- **`/reverse?layer=address` (#24):** Returns only house-number features (`osm_key=place`, `osm_value=house`, `type=house`) sorted by distance within `radius`, excluding streets, places, and named POIs. Lifts the per-street `keep=5` cap and the 3 km street-centroid guard, skips street polyline decoding when only addresses are requested, defaults `limit` to `50` and raises the cap to `500` exclusively for `layer=address`. Existing `layer=house`, `limit=1`, and unfiltered `/reverse` behaviour is unchanged. Works immediately on existing `v3` shards.
+- **Preserve `osm_type` and `osm_id` on house-number hits (#25):** Added optional backwards-compatible shard sections `Sec::NumOsmOff` and `Sec::NumOsmData` storing per-type zigzag delta-encoded `(osm_type, osm_id)` for streets with OSM house numbers (~3.2 bytes/house, +1.6 % total size on `gr.idx`: 49.0 MB -> 49.8 MB). When an address register (`--register-at`) and OSM share a house number, the OSM identity is preserved, and dedicated `Kind::House` objects take precedence over named POIs at the same number. Read only during JSON formatting (zero search/reverse hot-path overhead); older shards without `NumOsmData` continue to open and serve seamlessly.
+- **House-number grid-cell indexing fix:** Fixed `Builder::finish` passing `1e-7`-degree coordinates instead of `1e-5`-degree units when adding street house numbers to spatial grid cells (`push_cell(unit(hx), unit(hy))`), ensuring long streets without polylines are indexed in every cell their houses occupy.
+- **Prebuilt GHCR planet shards workflow:** Raised `.github/workflows/shards.yml` job timeout from 180 to 360 minutes so the full-planet build (~360M objects + BEV Austria) completes with headroom.
+
+### Before vs after (`v0.1.12` vs `v0.1.13`, release build)
+
+Measured on the same machine and existing `v3` shards (3 alternating A/B runs median, 8 server workers on CPUs 0-7, 16 load clients on CPUs 8-15, `--answer-cache-mb 0`):
+
+| Metric | `v0.1.12` | `v0.1.13` | Delta |
+| --- | ---: | ---: | ---: |
+| **`/reverse?layer=address&limit=500` (Vienna Grillgasse 22, 100 m / 200 m / 500 m)** | not supported | **30 / 104 / 500 houses** (`non_house=0`, 7,139 req/s, p50 2.28 ms) | **Added (#24)** |
+| **House-number `osm_type` / `osm_id` (rebuilt `gr.idx`, 180,304 houses)** | omitted | **preserved** (`+0.79 MB` / `+1.6 %` shard size, ~3.2 B/house) | **Fixed (#25)** |
+| **AT forward load (`/api`, 16 clients)** | 29,022 req/s (p50 0.32 ms) | **29,028 req/s** (p50 0.32 ms) | **+0.02 % (unchanged)** |
+| **`/reverse` unfiltered (16 clients)** | 5,755 req/s (p50 2.87 ms) | **5,680 req/s** (p50 2.90 ms) | -1.30 % (within noise) |
+| **`/reverse?layer=street&limit=50` (16 clients)** | 7,897 req/s (p50 1.98 ms) | **7,766 req/s** (p50 2.01 ms) | -1.66 % (within noise) |
+| **AT sealed accuracy** (`at-view-20261208`) | identical | **identical (+0.000)** | 0 regressions |
+| **AT reverse accuracy** (`at-reverse-8`, 434 queries) | 329/434 | **329/434 (+0.000)** | 0 regressions |
+| **DE sealed accuracy** (`de-view-20261208`) | identical | **identical (+0.000)** | 0 regressions |
 
 ## 0.1.12 (2026-12-10)
 
