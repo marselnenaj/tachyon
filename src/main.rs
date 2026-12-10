@@ -1,6 +1,6 @@
 //! tachyon: a geocoder for the whole world that runs on a small server.
 //!
-//!   tachyon build --dump <photon dump .jsonl, or - for stdin> --out <dir> [--only at,de] [--world]
+//!   tachyon build --dump <photon dump .jsonl or .jsonl.zst, or - for stdin> --out <dir> [--only at,de] [--world]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
 //!                 [--register-at <dir>] [--name-langs de,fr] [--threads 4] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
@@ -95,6 +95,14 @@ enum Piece {
     Event(dump::Event),
     /// a run of one country's places, numbered for its shard
     Shard(String, LocalBatch),
+}
+
+/// Tells the reading a builder has ended when dropped, so also when it panics: then it is not waited for forever.
+struct Ended(std::sync::mpsc::Sender<()>);
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// A builder on its own thread; runs `then` once all batches are added.
@@ -397,16 +405,25 @@ fn build(args: &[String]) {
         prune_stale_parts(&out);
         return;
     }
-    let input: Box<dyn std::io::Read + Send> = match arg(args, "--dump").as_deref() {
-        Some("-") => {
+    // the dump: stdin, plain text, zstd, or zstd of many frames (pzstd), which the reading threads decompress
+    let dump = arg(args, "--dump").unwrap_or_else(|| {
+        eprintln!("--dump <file or ->");
+        std::process::exit(2)
+    });
+    let file = (dump != "-").then(|| std::fs::File::open(&dump).expect("the dump"));
+    // (read-only, and the file is not changed while the build runs)
+    let frames = file.as_ref().map(|f| unsafe { memmap2::Mmap::map(f) }.expect("mapping the dump"));
+    let multi = frames.as_ref().is_some_and(|m| dump::is_multi_frame(m));
+    let input: Box<dyn std::io::Read + Send> = match file {
+        None => {
             grow_stdin_pipe();
             Box::new(std::io::stdin())
         }
-        Some(p) => Box::new(std::fs::File::open(p).expect("the dump")),
-        None => {
-            eprintln!("--dump <file or ->");
-            std::process::exit(2)
+        Some(_) if multi => Box::new(std::io::empty()),
+        Some(f) if frames.as_ref().is_some_and(|m| dump::is_zstd(m)) => {
+            Box::new(zstd::stream::read::Decoder::new(f).expect("the dump's zstd"))
         }
+        Some(f) => Box::new(f),
     };
     let t = Instant::now();
     // one builder thread per shard, so a country finishes while the next is read
@@ -464,12 +481,15 @@ fn build(args: &[String]) {
         m
     };
     let mut cur: Option<(String, Worker<()>)> = None;
-    let mut running: std::collections::VecDeque<std::thread::JoinHandle<()>> = Default::default();
+    // (wait for whichever builder ends first: waiting for the oldest stalled reading behind a large country)
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel::<()>();
+    let mut running: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut live = 0usize;
     let mut done: Vec<String> = Vec::new();
     let mut date = String::new();
     let mut countries = std::collections::BTreeMap::new();
     let mut seen = 0u64;
-    let res = dump::read_batches(input, threads, map, |m: Mapped| {
+    let mut each = |m: Mapped| {
         if (seen + m.places) / 5_000_000 > seen / 5_000_000 {
             eprintln!("{} objects read ({:.0} s)", (seen + m.places) / 5_000_000 * 5_000_000, t.elapsed().as_secs_f64());
         }
@@ -490,10 +510,11 @@ fn build(args: &[String]) {
             if cur.as_ref().is_none_or(|c| c.0 != cc) {
                 if let Some((cc, w)) = cur.take() {
                     done.push(cc);
-                    running.push_back(w.close());
+                    running.push(w.close());
                 }
-                while running.len() >= jobs {
-                    running.pop_front().unwrap().join().expect("a shard's builder");
+                while live >= jobs {
+                    ended_rx.recv().expect("a shard's builder");
+                    live -= 1;
                 }
                 if done.contains(&cc) {
                     eprintln!("the dump is not sorted by country: {cc} comes again and gets another shard");
@@ -505,18 +526,29 @@ fn build(args: &[String]) {
                     b.countries.insert(cc.clone(), c.clone());
                 }
                 add_register(&mut b, register_at.as_ref());
-                let (out, stamp) = (out.clone(), stamp.clone());
-                cur = Some((cc.clone(), Worker::start(b, move |b| finish(b, &out, &stamp))));
+                let (out, stamp, ended) = (out.clone(), stamp.clone(), Ended(ended_tx.clone()));
+                cur = Some((
+                    cc.clone(),
+                    Worker::start(b, move |b| {
+                        let _ended = ended;
+                        finish(b, &out, &stamp);
+                    }),
+                ));
+                live += 1;
             }
             cur.as_ref().unwrap().1.send(lb);
         }
         if let (Some(w), Some(lb)) = (world.as_ref(), m.world) {
             w.send(lb);
         }
-    });
+    };
+    let res = match &frames {
+        Some(data) if multi => dump::read_frames(data, threads, map, &mut each),
+        _ => dump::read_batches(input, threads, map, &mut each),
+    };
     let (lines, bad) = res.expect("reading the dump");
     if let Some((_, w)) = cur.take() {
-        running.push_back(w.close());
+        running.push(w.close());
     }
     for h in running {
         h.join().expect("a shard's builder");

@@ -640,93 +640,238 @@ pub fn read_batches<T: Send>(
     input: impl Read + Send,
     threads: usize,
     map: impl Fn(Vec<Event>) -> T + Sync,
+    each: impl FnMut(T),
+) -> std::io::Result<(u64, u64)> {
+    run(threads, |feed: &mut Feed| read_blocks(input, feed), map, each)
+}
+
+/// Like `read_batches`, for a zstd file of many frames (as `pzstd` writes): the reading threads decompress the
+/// frames themselves, so no single thread decompresses or copies the whole dump.
+pub fn read_frames<T: Send>(
+    data: &[u8],
+    threads: usize,
+    map: impl Fn(Vec<Event>) -> T + Sync,
+    each: impl FnMut(T),
+) -> std::io::Result<(u64, u64)> {
+    run(
+        threads,
+        |feed: &mut Feed| {
+            let mut off = 0;
+            while off < data.len() {
+                let rest = &data[off..];
+                let len = zstd::zstd_safe::find_frame_compressed_size(rest)
+                    .map_err(|_| std::io::Error::other(format!("not a zstd frame at byte {off}")))?;
+                let magic = u32::from_le_bytes(rest[..4].try_into().unwrap());
+                // (skippable frames, such as pzstd's frame sizes, carry no text)
+                if magic & 0xFFFF_FFF0 != 0x184D_2A50 && !feed.send(Job::Frame(rest[..len].to_vec())) {
+                    return Ok(());
+                }
+                off += len;
+            }
+            Ok(())
+        },
+        map,
+        each,
+    )
+}
+
+/// Whether a file is zstd made of many frames, so `read_frames` can read it: pzstd starts with a skippable frame.
+pub fn is_multi_frame(data: &[u8]) -> bool {
+    data.len() >= 4 && u32::from_le_bytes(data[..4].try_into().unwrap()) & 0xFFFF_FFF0 == 0x184D_2A50
+}
+
+/// Whether a file starts like zstd.
+pub fn is_zstd(head: &[u8]) -> bool {
+    head.len() >= 4 && u32::from_le_bytes(head[..4].try_into().unwrap()) == 0xFD2F_B528
+}
+
+/// A piece of the dump for a reading thread: whole lines, or a zstd frame whose ends may cut lines.
+pub enum Job {
+    Lines(Vec<u8>),
+    Frame(Vec<u8>),
+}
+
+/// Hands jobs to the reading threads, at most so many ahead of the ones already given to `each`.
+pub struct Feed {
+    tx: std::sync::mpsc::SyncSender<(u64, Job)>,
+    window: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    max_in_flight: u64,
+    seq: u64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Feed {
+    /// false: reading has stopped
+    fn send(&mut self, job: Job) -> bool {
+        use std::sync::atomic::Ordering;
+        {
+            let (mu, cv) = &*self.window;
+            let mut emitted = mu.lock().unwrap();
+            while self.seq.saturating_sub(*emitted) >= self.max_in_flight && !self.stop.load(Ordering::Relaxed) {
+                emitted = cv.wait(emitted).unwrap();
+            }
+        }
+        if self.stop.load(Ordering::Relaxed) || self.tx.send((self.seq, job)).is_err() {
+            return false;
+        }
+        self.seq += 1;
+        true
+    }
+}
+
+/// Reads a stream in blocks of whole lines.
+fn read_blocks(mut rd: impl Read, feed: &mut Feed) -> std::io::Result<()> {
+    // (read in blocks and cut at the last line end: reading line by line made this thread the bottleneck)
+    const BATCH: usize = 4 << 20;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut eof = false;
+    loop {
+        let mut batch: Vec<u8> = Vec::with_capacity(BATCH + (1 << 16));
+        batch.append(&mut carry);
+        let mut filled = batch.len();
+        // a line longer than a batch makes the batch grow until it ends
+        while !eof && (filled < BATCH || !batch[..filled].contains(&b'\n')) {
+            if batch.len() < filled + (1 << 16) {
+                batch.resize((filled + (1 << 16)).max(BATCH), 0);
+            }
+            let n = rd.read(&mut batch[filled..])?;
+            if n == 0 {
+                eof = true;
+            }
+            filled += n;
+        }
+        batch.truncate(filled);
+        if !eof {
+            let end = batch.iter().rposition(|&b| b == b'\n').expect("a line end") + 1;
+            carry.extend_from_slice(&batch[end..]);
+            batch.truncate(end);
+        }
+        if batch.is_empty() || !feed.send(Job::Lines(batch)) {
+            return Ok(());
+        }
+    }
+}
+
+/// What a reading thread made of a job: the job's whole lines through `map`, and for a frame the bytes before
+/// its first and after its last line end, which belong to lines that cross into the frames next to it.
+struct Done<T> {
+    head: Vec<u8>,
+    /// whether the job has a line end at all (else all its bytes are in `head`)
+    ends: bool,
+    mapped: T,
+    tail: Vec<u8>,
+    lines: u64,
+    bad: u64,
+}
+
+fn parse_lines(text: &[u8], out: &mut Vec<Event>) -> (u64, u64) {
+    let (mut lines, mut bad) = (0, 0);
+    for line in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        lines += 1;
+        if !parse_line(line, out) {
+            bad += 1;
+        }
+    }
+    (lines, bad)
+}
+
+/// The reading threads take jobs from `produce`; `each` gets their results in the dump's order. Lines cut by
+/// frame ends are joined and read here, in order, so the result does not depend on how the dump was cut.
+fn run<T: Send>(
+    threads: usize,
+    produce: impl FnOnce(&mut Feed) -> std::io::Result<()> + Send,
+    map: impl Fn(Vec<Event>) -> T + Sync,
     mut each: impl FnMut(T),
 ) -> std::io::Result<(u64, u64)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::sync_channel;
     use std::sync::{Arc, Condvar, Mutex};
-    const BATCH: usize = 4 << 20;
     let threads = threads.max(1);
-    let max_in_flight = (threads * 4) as u64;
     let window = Arc::new((Mutex::new(0u64), Condvar::new()));
-    let (to_parse, parse_rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (to_parse, parse_rx) = sync_channel::<(u64, Job)>(threads * 2);
     let parse_rx = Arc::new(Mutex::new(parse_rx));
-    let (to_main, main_rx) = sync_channel::<(u64, T, u64, u64)>(threads * 2);
+    let (to_main, main_rx) = sync_channel::<(u64, Done<T>)>(threads * 2);
     let map = &map;
+    // (on any way out of here, a panic included, the reader stops waiting, so the error ends the build instead of
+    // leaving it hanging)
+    struct Stop(Arc<AtomicBool>, Arc<(Mutex<u64>, Condvar)>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            let _guard = self.1 .0.lock();
+            self.1 .1.notify_all();
+        }
+    }
     std::thread::scope(|sc| {
-        // whole lines, a few megabytes at a time, bounded by in-flight window so `waiting` cannot grow unbounded
-        let reader_window = window.clone();
-        let reader = sc.spawn(move || -> std::io::Result<()> {
-            // (read in blocks and cut at the last line end: reading line by line made this thread the bottleneck)
-            let mut rd = input;
-            let mut seq = 0u64;
-            let mut carry: Vec<u8> = Vec::new();
-            let mut eof = false;
-            loop {
-                {
-                    let (mu, cv) = &*reader_window;
-                    let mut emitted = mu.lock().unwrap();
-                    while seq.saturating_sub(*emitted) >= max_in_flight {
-                        emitted = cv.wait(emitted).unwrap();
-                    }
-                }
-                let mut batch: Vec<u8> = Vec::with_capacity(BATCH + (1 << 16));
-                batch.append(&mut carry);
-                let mut filled = batch.len();
-                // a line longer than a batch makes the batch grow until it ends
-                while !eof && (filled < BATCH || !batch[..filled].contains(&b'\n')) {
-                    if batch.len() < filled + (1 << 16) {
-                        batch.resize((filled + (1 << 16)).max(BATCH), 0);
-                    }
-                    let n = rd.read(&mut batch[filled..])?;
-                    if n == 0 {
-                        eof = true;
-                    }
-                    filled += n;
-                }
-                batch.truncate(filled);
-                if !eof {
-                    let end = batch.iter().rposition(|&b| b == b'\n').expect("a line end") + 1;
-                    carry.extend_from_slice(&batch[end..]);
-                    batch.truncate(end);
-                }
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                if to_parse.send((seq, batch)).is_err() {
-                    return Ok(());
-                }
-                seq += 1;
-            }
-        });
+        let _stop = Stop(stop.clone(), window.clone());
+        let mut feed = Feed { tx: to_parse, window: window.clone(), max_in_flight: (threads * 4) as u64, seq: 0, stop: stop.clone() };
+        let reader = sc.spawn(move || produce(&mut feed));
         for _ in 0..threads {
             let rx = parse_rx.clone();
             let tx = to_main.clone();
-            sc.spawn(move || loop {
-                let next = rx.lock().unwrap().recv();
-                let Ok((seq, batch)) = next else { return };
-                let mut out = Vec::new();
-                let (mut lines, mut bad) = (0u64, 0u64);
-                for line in batch.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                    lines += 1;
-                    if !parse_line(line, &mut out) {
-                        bad += 1;
+            let stop = Stop(stop.clone(), window.clone());
+            sc.spawn(move || {
+                let _stop = stop;
+                loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok((seq, job)) = next else { return };
+                    let mut out = Vec::new();
+                    let done = match job {
+                        Job::Lines(text) => {
+                            let (lines, bad) = parse_lines(&text, &mut out);
+                            Done { head: Vec::new(), ends: false, mapped: map(out), tail: Vec::new(), lines, bad }
+                        }
+                        Job::Frame(z) => {
+                            let text = match zstd::stream::decode_all(&z[..]) {
+                                Ok(t) => t,
+                                Err(e) => panic!("a zstd frame of the dump: {e}"),
+                            };
+                            match (text.iter().position(|&b| b == b'\n'), text.iter().rposition(|&b| b == b'\n')) {
+                                (Some(i), Some(j)) => {
+                                    let (lines, bad) = parse_lines(&text[i + 1..=j], &mut out);
+                                    Done {
+                                        head: text[..=i].to_vec(),
+                                        ends: true,
+                                        mapped: map(out),
+                                        tail: text[j + 1..].to_vec(),
+                                        lines,
+                                        bad,
+                                    }
+                                }
+                                _ => Done { head: text, ends: false, mapped: map(out), tail: Vec::new(), lines: 0, bad: 0 },
+                            }
+                        }
+                    };
+                    if tx.send((seq, done)).is_err() {
+                        return;
                     }
-                }
-                if tx.send((seq, map(out), lines, bad)).is_err() {
-                    return;
                 }
             });
         }
         drop(to_main);
-        let mut waiting: BTreeMap<u64, T> = BTreeMap::new();
+        let mut waiting: BTreeMap<u64, Done<T>> = BTreeMap::new();
         let (mut next, mut lines, mut bad) = (0u64, 0u64, 0u64);
-        for (seq, mapped, l, b) in main_rx {
-            lines += l;
-            bad += b;
-            waiting.insert(seq, mapped);
+        // the start of a line that a frame cut
+        let mut carry: Vec<u8> = Vec::new();
+        let joined = |text: &[u8]| -> (u64, u64, Option<T>) {
+            let mut out = Vec::new();
+            let (l, b) = parse_lines(text, &mut out);
+            (l, b, (l > 0).then(|| map(out)))
+        };
+        for (seq, done) in main_rx {
+            waiting.insert(seq, done);
             let mut advanced = false;
-            while let Some(mapped) = waiting.remove(&next) {
-                each(mapped);
+            while let Some(d) = waiting.remove(&next) {
+                lines += d.lines;
+                bad += d.bad;
+                carry.extend_from_slice(&d.head);
+                if d.ends {
+                    let (l, b, m) = joined(&carry);
+                    (lines, bad) = (lines + l, bad + b);
+                    m.map(&mut each);
+                    carry = d.tail;
+                }
+                each(d.mapped);
                 next += 1;
                 advanced = true;
             }
@@ -736,6 +881,9 @@ pub fn read_batches<T: Send>(
                 cv.notify_all();
             }
         }
+        let (l, b, m) = joined(&carry);
+        (lines, bad) = (lines + l, bad + b);
+        m.map(&mut each);
         reader.join().expect("the reading thread")?;
         Ok((lines, bad))
     })

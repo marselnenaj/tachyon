@@ -1561,3 +1561,34 @@ fn landmarks_translated_names_and_exact_names_beat_replicas_and_category_hits() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn describe(ev: dump::Event) -> String {
+    match ev {
+        dump::Event::Header(d) => format!("header {d}"),
+        dump::Event::Countries(c) => format!("countries {c:?}"),
+        dump::Event::Place(p) => format!("{p:?}"),
+    }
+}
+
+#[test]
+fn reads_a_dump_of_many_zstd_frames_like_a_stream() {
+    let mut want = Vec::new();
+    dump::read(DUMP.as_bytes(), 1, |ev| want.push(describe(ev))).unwrap();
+    // frames far smaller than a line, as pzstd writes them (each after a skippable frame), so lines cross many
+    for size in [7, 64, 1000, DUMP.len()] {
+        let mut z = Vec::new();
+        for part in DUMP.as_bytes().chunks(size) {
+            z.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+            z.extend_from_slice(&4u32.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend(zstd::bulk::compress(part, 3).unwrap());
+        }
+        assert!(dump::is_multi_frame(&z));
+        for threads in [1, 3] {
+            let mut got = Vec::new();
+            let (lines, bad) = dump::read_frames(&z, threads, |evs| evs, |evs| got.extend(evs.into_iter().map(describe))).unwrap();
+            assert_eq!((lines, bad), (DUMP.lines().count() as u64, 0), "frames of {size} bytes, {threads} threads");
+            assert_eq!(got, want, "frames of {size} bytes, {threads} threads");
+        }
+    }
+}
