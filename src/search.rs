@@ -1537,8 +1537,8 @@ fn run(
         let (mut covered, mut exact) = (0u32, 0u32);
         let mut split_part = false;
         let mut num_named = 0u32;
-        // which query words a name names at all, exactly, and which another name or spelling of it names
-        let (mut name_mask, mut exact_name_mask, mut alt_mask, mut alt_any_mask) = (0u32, 0u32, 0u32, 0u32);
+        // which query words a name names at all, exactly, non-typo (exact or live prefix), and via alternate names
+        let (mut name_mask, mut exact_name_mask, mut clean_name_mask, mut alt_mask, mut alt_any_mask) = (0u32, 0u32, 0u32, 0u32, 0u32);
         let named = nn + e.nx as usize;
         for (j, &t) in toks[..n].iter().enumerate() {
             let role = if j < nw {
@@ -1580,6 +1580,9 @@ fn run(
                 name_mask |= 1 << i;
                 if r >= 0.999 {
                     exact_name_mask |= 1 << i;
+                }
+                if r >= 0.89 || (i == nt - 1 && pre > 0.0) {
+                    clean_name_mask |= 1 << i;
                 }
                 if j >= nw {
                     alt_any_mask |= 1 << i;
@@ -1806,7 +1809,11 @@ fn run(
         let text_avg = best[..nt].iter().sum::<f32>() / nt as f32;
         // (a missing pair of characters costs less than a missing word)
         let missing_cost: f32 = (0..nt).filter(|&i| best[i] <= 0.0).map(|i| if is_pair[i] { 0.5 } else { 2.0 }).sum();
+        let name_typo = name_mask != 0 && (name_mask & !clean_name_mask) != 0;
         let mut score = 3.0 * text_avg + 1.2 * cov + 2.5 * (e.imp as f32 / 255.0) - missing_cost - 0.50 * kind_swaps as f32;
+        if name_typo {
+            score -= 0.50;
+        }
         if only_street_kind && unmatched == 0 {
             score -= 2.5;
         }
@@ -1862,6 +1869,10 @@ fn run(
         // when a distinctive (non-kind) query word is missing or words were dropped in `without_words`,
         // only allow house lookup if this street's own full display name matched (`cov >= 0.99`) with an
         // exact distinctive name word.
+        // A street whose own name matched via a typo/phonetic edit or street-kind swap (not exact or live prefix):
+        // damp its house-number boost so a neighbouring 1-edit street cannot outrank an exact existing street
+        // when a house number is unmapped.
+        let street_typo = e.kind == 1 && (name_typo || kind_swaps > 0);
         let allow_street_house = e.kind != 1
             || (!only_street_kind
                 && ((unmatched_non_kind == 0 && partial.is_none())
@@ -1940,7 +1951,7 @@ fn run(
                 if let Some((i, bonus, x, y)) = found {
                     num = i;
                     (hx, hy) = (x, y);
-                    score += bonus;
+                    score += if street_typo { bonus * 0.4 } else { bonus };
                     continue;
                 }
             }

@@ -2588,3 +2588,101 @@ fn german_place_prepositions_spa_prefixes_and_overspecific_cities() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exact_street_beats_nearby_one_edit_typo_neighbour() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-exact-street-vs-typo", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::DE);
+    // Exact residential street in one part of a city, carrying house #2 only (no #20)
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Kellerweg".into()],
+        postcode: "1210".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.40,
+        lat: 48.27,
+        importance: 0.10,
+        osm_type: b'W',
+        osm_id: 2001,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Kellerweg".into(),
+        housenumber: "2".into(),
+        postcode: "1210".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.40,
+        lat: 48.27,
+        osm_type: b'N',
+        osm_id: 2002,
+        ..Default::default()
+    });
+    // Higher-importance 1-edit neighbour street in another part of the city carrying #2 and #20
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "secondary".into(),
+        names: vec!["Kallerweg".into()],
+        postcode: "1110".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.415,
+        lat: 48.175,
+        importance: 0.25,
+        osm_type: b'W',
+        osm_id: 2003,
+        ..Default::default()
+    });
+    for (i, nr) in ["2", "20"].into_iter().enumerate() {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Kallerweg".into(),
+            housenumber: nr.into(),
+            postcode: "1110".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: 16.415,
+            lat: 48.175,
+            osm_type: b'N',
+            osm_id: 2004 + i as u64,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let s = &w.shards[0];
+
+    // Missing house number on exact street: exact street must beat 1-edit neighbour carrying that number
+    let hits = w.search(&Query { q: "Kellerweg 20".into(), lon: Some(16.37), lat: Some(48.21), limit: 3, typos: true, ..Default::default() });
+    assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some("Kellerweg"), "Kellerweg 20 from city centre");
+
+    // Exact street + existing number must beat closer higher-importance 1-edit neighbour
+    let hits = w.search(&Query { q: "Kellerweg 2".into(), lon: Some(16.415), lat: Some(48.175), limit: 3, typos: true, ..Default::default() });
+    let e0 = s.ent(hits[0].ent);
+    assert_eq!(s.str(e0.name).as_deref(), Some("Kellerweg"), "Kellerweg 2 near Kallerweg");
+    assert_eq!(s.num(&e0, hits[0].num).map(|n| n.0).as_deref(), Some("2"));
+
+    // Bare exact street must beat closer higher-importance 1-edit neighbour
+    let hits = w.search(&Query { q: "Kellerweg".into(), lon: Some(16.415), lat: Some(48.175), limit: 3, typos: true, ..Default::default() });
+    assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some("Kellerweg"), "Kellerweg near Kallerweg");
+
+    // Genuine typo with no exact match must still resolve to the matching street and house number
+    let hits = w.search(&Query { q: "Kalerweg 20".into(), lon: Some(16.37), lat: Some(48.21), limit: 3, typos: true, ..Default::default() });
+    let e0 = s.ent(hits[0].ent);
+    assert_eq!(s.str(e0.name).as_deref(), Some("Kallerweg"), "genuine typo Kalerweg 20");
+    assert_eq!(s.num(&e0, hits[0].num).map(|n| n.0).as_deref(), Some("20"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

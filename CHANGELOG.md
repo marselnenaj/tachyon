@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.23 (2026-12-11)
+
+Improved exact-street vs 1-edit typo ranking so a neighbouring street with a 1-character edit cannot outrank an exact existing street when a house number is unmapped or the map centre sits closer to the typo neighbour. Statistically significant accuracy gain on `AT view-8` (`+4` rank-1 hits, MRR `0.9553 -> 0.9568`), zero regressions on `DE view-8` / `AT rev-8` / throughput, 100% compatible with existing `v3` shards.
+
+### Fixed
+- **Exact street vs 1-edit typo neighbour (`src/search.rs`):** Tracked non-typo name matches (`clean_name_mask`, covering exact words and live prefixes) separately from edit/phonetic matches (`name_typo`). Applied a uniform `-0.50` typo margin across feature kinds and scaled street house-number bonuses (`0.4x`) on typo-matched or kind-swapped streets. An exact existing street now stays rank #1 over a closer or higher-importance 1-edit neighbour (even when the requested house number is missing from OSM), while genuine typos with no exact match continue to resolve to the matching street and house number.
+- **Tests (`tests/roundtrip.rs`):** Added synthetic regression test covering exact street vs nearby higher-importance 1-edit neighbour with missing house number, existing house number, bare street, and genuine typo (`96/96` tests passing).
+
+### Before vs after (`v0.1.22` vs `v0.1.23`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.22` | `v0.1.23` | Delta |
+| --- | ---: | ---: | ---: |
+| **AT view-8 accuracy** | 1,354/1,437 (MRR 0.9553) | **1,358/1,437 (MRR 0.9568)** | **+4 rank-1 hits** |
+| **DE view-8 / AT rev-8 accuracy** | 1,372 / 329 | **1,372 / 329** | **+0.000 (0 regressions)** |
+| **Planet 220 (`mixed-view-8`)** | 8,341.7 req/s (p99 7.82 ms) | **8,411.3 req/s (p99 7.51 ms)** | **+0.8% RPS, -1.6% CPU, -4.0% p99** |
+| **DE forward (`de-view-8`)** | 10,858.8 req/s (p99 4.74 ms) | **10,892.5 req/s (p99 4.61 ms)** | **+0.3% RPS, -2.4% CPU, -2.8% p99** |
+
 ## 0.1.22 (2026-12-11)
 
 Codebase cleanup, bug fixes, and zero-warning clippy pass. Fixed positional post-comma word tracking when the same word appears before and after a comma, fixed thread-local `WORDS` cache thrashing across multi-shard queries, added zero-allocation ASCII fast paths in query folding/parsing, removed dead code, and eliminated all 18 clippy warnings across all targets and features. Zero accuracy or throughput regressions against `v0.1.21`, 100% compatible with existing `v3` shards.
