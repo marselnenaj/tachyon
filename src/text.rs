@@ -407,10 +407,47 @@ fn uk_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
     None
 }
 
+/// A Dutch postcode (`3521 CB` or `3521CB`): four digits (`1000`..=`9999`) followed by two ASCII letters
+/// (excluding PostNL's unused `SA`, `SD`, `SS`). Gated to NL shards by `parse_for` so four-digit postcodes or
+/// house numbers followed by two-letter words (`3100 St Pölten`, `1010 Am Graben`, `1234 NE Main St`) in other
+/// countries are never eaten.
+fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
+    fn valid_pair(p: &[u8]) -> bool {
+        p.len() == 2
+            && p[0].is_ascii_alphabetic()
+            && p[1].is_ascii_alphabetic()
+            && !matches!(
+                (p[0].to_ascii_lowercase(), p[1].to_ascii_lowercase()),
+                (b's', b'a') | (b's', b'd') | (b's', b's')
+            )
+    }
+    let b = t.as_bytes();
+    if !t.is_ascii() || b.len() < 4 || !matches!(b[0], b'1'..=b'9') || !b[1..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if b.len() == 6 && valid_pair(&b[4..6]) {
+        return Some((crate::build::norm_num(t), false));
+    }
+    if b.len() == 4 {
+        if let Some(rn) = raw_next {
+            let clean = rn.trim_end_matches([',', ';']);
+            if clean.is_ascii() && valid_pair(clean.as_bytes()) {
+                return Some((crate::build::norm_num(&format!("{t}{clean}")), true));
+            }
+        }
+    }
+    None
+}
+
 /// Splits a query into its text and its house numbers. A house number stands alone (`12`, `12a`, `12 a`, `4/2`,
 /// `12-14`) or closes a run of Chinese or Japanese characters (`丸の内1-9-1`); a number inside a word or a name
 /// stays text.
 pub fn parse(q: &str) -> Parsed {
+    parse_for(q, false)
+}
+
+/// Like `parse`, with country-specific postcode merging enabled when `nl_postcodes` is true (`3521 CB` -> `3521cb`).
+pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
     let q = normalize_numbers(q);
     let mut out = Parsed::default();
     for seg in q.split([',', ';']) {
@@ -430,12 +467,21 @@ pub fn parse(q: &str) -> Parsed {
             }
             // A UK postcode ("G2 2ND", "SW1A 2AA", "G22ND") is a postcode, not a word: its outward code starts
             // with a letter, and as a word it is in no entry, so no address that holds it would match.
-            let next = tokens.get(idx + 1).map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()));
+            let raw_next = tokens.get(idx + 1).copied();
+            let next = raw_next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()));
             if let Some(pc) = uk_postcode(t, next) {
                 skip_next = pc.1;
                 out.nums.push((pc.0, 0));
                 attach_letter = false;
                 continue;
+            }
+            if nl_postcodes {
+                if let Some(pc) = nl_postcode(t, raw_next) {
+                    skip_next = pc.1;
+                    out.nums.push((pc.0, 0));
+                    attach_letter = false;
+                    continue;
+                }
             }
             if attach_letter && raw.len() == 1 && raw.as_bytes()[0].is_ascii_alphabetic() {
                 let is_dir = matches!(raw.as_bytes()[0].to_ascii_lowercase(), b'n' | b's' | b'e' | b'w');
@@ -712,6 +758,56 @@ const SUFFIX_DE: &[&str] = &[
 ];
 const SUFFIX_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "kade", "dijk", "singel", "steeg"];
 
+const STREET_KIND_DE: &[&str] = &[
+    "strasse",
+    "gasse",
+    "weg",
+    "allee",
+    "platz",
+    "ring",
+    "gurtel",
+    "kai",
+    "ufer",
+    "steig",
+    "zeile",
+    "promenade",
+    "damm",
+    "chaussee",
+    "pfad",
+    "steg",
+    "stiege",
+];
+const STREET_KIND_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "kade", "dijk", "singel", "steeg", "pad", "dreef"];
+const STREET_KIND_EN: &[&str] = &[
+    "st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy",
+];
+const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage"];
+const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "camino", "carrera", "ronda"];
+const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
+const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
+
+/// Whether `w` (in canonical index form) is a generic thoroughfare kind word for `langs` (e.g. `strasse`,
+/// `gasse`, `weg`, `allee`, `platz`, `promenade` in German).
+pub fn is_street_kind(w: &str, langs: u32) -> bool {
+    if langs == 0 || w.len() > 12 {
+        return false;
+    }
+    for (l, list) in [
+        (DE, STREET_KIND_DE),
+        (NL, STREET_KIND_NL),
+        (EN, STREET_KIND_EN),
+        (FR, STREET_KIND_FR),
+        (ES, STREET_KIND_ES),
+        (IT, STREET_KIND_IT),
+        (PT, STREET_KIND_PT),
+    ] {
+        if langs & l != 0 && list.contains(&w) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The last part of a compound street or place name: "mariahilferstrasse" is ("mariahilfer", "strasse").
 pub fn split_suffix(w: &str, langs: u32) -> Option<(&str, &'static str)> {
     for (l, list) in [(DE, SUFFIX_DE), (NL, SUFFIX_NL)] {
@@ -834,6 +930,38 @@ mod tests {
         // an outward code alone, or a word of that shape, stays text
         let p = parse("A1 Road, Newark");
         assert!(p.nums.is_empty());
+    }
+
+    #[test]
+    fn parses_nl_postcodes_and_street_kinds() {
+        let p = parse_for("Croeselaan 18 3521 CB Utrecht Nederland", true);
+        assert_eq!(p.nums, vec![("18".to_string(), 2), ("3521cb".to_string(), 0)]);
+        assert_eq!(words(&p.text, NL), vec!["croeselaan", "utrecht", "nederland"]);
+        let p = parse_for("Croeselaan 18 3521cb Utrecht", true);
+        assert_eq!(p.nums, vec![("18".to_string(), 2), ("3521cb".to_string(), 0)]);
+        // PostNL excludes SA, SD, SS; punctuated abbreviations ("St.") stay text
+        let p = parse_for("3521 SS Utrecht", true);
+        assert_eq!(p.nums, vec![("3521".to_string(), 4)]);
+        let p = parse_for("3521 St. Utrecht", true);
+        assert_eq!(p.nums, vec![("3521".to_string(), 4)]);
+        // Non-NL shards never merge 4-digit + 2-letter tokens ("3100 St Pölten", "1010 Am Graben", "1234 NE Main St")
+        let p = parse("3100 St Pölten");
+        assert_eq!(p.nums, vec![("3100".to_string(), 4)]);
+        assert_eq!(words(&p.text, DE), vec!["sankt", "polten"]);
+        let p = parse("1010 Am Graben");
+        assert_eq!(p.nums, vec![("1010".to_string(), 4)]);
+        assert_eq!(words(&p.text, DE), vec!["am", "graben"]);
+        let p = parse("1234 NE Main St");
+        assert_eq!(p.nums, vec![("1234".to_string(), 4)]);
+        assert_eq!(words(&p.text, EN), vec!["ne", "main", "st"]);
+        // Generic street kinds are language-gated
+        assert!(is_street_kind("strasse", DE));
+        assert!(is_street_kind("gasse", DE));
+        assert!(is_street_kind("weg", DE));
+        assert!(is_street_kind("allee", DE));
+        assert!(!is_street_kind("kohler", DE));
+        assert!(!is_street_kind("gasse", EN));
+        assert!(is_street_kind("laan", NL));
     }
 
     #[test]

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.18 (2026-12-11)
+
+Soft street-kind equivalence (`#34`), prevention of unrelated-street house-number bleed (`#35`), and Dutch postcode parsing in full addresses (`#36`). Zero throughput or accuracy regressions against `v0.1.17` across 20,852 sealed queries, 100% compatible with existing `v3` shards. Thanks to @devskale (`#34`, `#35`) and @Danferno (`#36`) for the sharp bug reports.
+
+### Fixed
+- **Soft street-kind equivalence (`#34`, `src/text.rs`, `src/search.rs`):** Added language-aware generic thoroughfare kinds (`Straße`, `Gasse`, `Weg`, `Allee`, `Platz`, `Promenade`, etc. via `text::is_street_kind`). When a street matches at least one distinctive non-kind word in its own name, an unmatched street-kind word is scored as a soft kind mismatch (`0.30`, `-0.50` penalty) rather than a `-2.0` missing word. `Mela-Köhler-Gasse 5, 1220 Wien` now ranks `Mela-Köhler-Straße` #1 (and runs 6.2x faster: `2,146 us -> 343 us`) while exact street-kind matches keep priority whenever both exist.
+- **No house numbers from unrelated streets (`#35`, `src/search.rs`):** A street whose name only matched a generic street-kind word (`only_street_kind`, e.g. `Hainbuchenweg` matching only locality `Wildgarten` in `adm` plus generic suffix `weg`) or that missed a distinctive query word without full display-name coverage no longer hands out `type=house` numbers. `Wildgartenweg 7, Wien` now returns `Wildgartenallee 7` #1 with and without a map bias, and queries for nonexistent streets no longer hand out houses from other streets.
+- **Dutch postcodes in full addresses (`#36`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** Added NL postcode parsing (`3521 CB` / `3521CB`, gated to NL shards via `text::parse_for` so 4-digit postcodes or house numbers followed by two-letter words like `3100 St Pölten`, `1010 Am Graben`, and `1234 NE Main St` in other countries stay untouched) and 4-digit NL district matching (`3521` vs `3512`). `Croeselaan 18 3521 CB Utrecht Nederland` now matches `Croeselaan 18` directly in one pass (`2,267 us -> 274 us`, 8.3x faster) while rejecting unrelated POIs in other postcode districts (`Domkerk`, `3512 JC`).
+- **Tests (`src/text.rs`, `tests/roundtrip.rs`):** Added unit and integration regression tests covering `#34`, `#35`, and `#36` (`91/91` tests passing).
+
+### Before vs after (`v0.1.17` vs `v0.1.18`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.17` | `v0.1.18` | Delta |
+| --- | ---: | ---: | ---: |
+| **DE forward (`de-view-8`)** | 11,140.1 req/s (p99 4.52 ms) | **11,145.3 req/s (p99 4.51 ms)** | **+0.0% RPS, -0.3% p99** |
+| **DE typo/half (`de-view-8`)** | 10,472.4 req/s (p99 4.40 ms) | **10,457.8 req/s (p99 4.39 ms)** | **-0.1% RPS, -0.3% p99** |
+| **AT reverse (`at-reverse-8`)** | 13,373.7 req/s (108 us/q CPU) | **13,417.9 req/s (107 us/q CPU)** | **+0.3% RPS, -0.8% CPU** |
+| **Planet 220 (`mixed-view-8`)** | 8,487.3 req/s (p99 7.66 ms) | **8,472.5 req/s (p99 7.57 ms)** | **-0.2% RPS, -0.9% CPU, -1.2% p99** |
+| **AT / DE view-8 + AT rev-8 accuracy** | 1,353 / 1,373 / 329 | **1,353 / 1,373 / 329** | **+0.000 (0 regressions)** |
+| **Sealed suites (20,852 queries)** | 4,878 / 4,849 / 4,959 / 4,912 | **4,877 / 4,850 / 4,957 / 4,912** | **level (0 regressions)** |
+
 ## 0.1.17 (2026-12-11)
 
 SWAR 3-to-8-byte varint decoding (`PR #33`), faster planar distance math without `fmod`/`hypot`, and top-k selection replacing full sorts on large result sets (-8.6% to -16.7% search/reverse CPU on top of `v0.1.16`, 0 accuracy regressions, 100% compatible with existing `v3` shards). Thanks to @weiserhase (Jan Keller, PR #33 and Issue #32 profiling).

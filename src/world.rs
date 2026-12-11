@@ -547,7 +547,13 @@ impl World {
                     continue;
                 }
             }
-            let words = search::words_of(&p.q, s.meta.langs);
+            let words = if s.meta.cc == "nl" {
+                let parsed = search::parse_of(&p.q, true);
+                let w = search::words_of(&parsed.text, s.meta.langs);
+                if w.is_empty() { search::words_of(&p.q, s.meta.langs) } else { w }
+            } else {
+                search::words_of(&p.q, s.meta.langs)
+            };
             let n = words.len();
             // Skip house numbers when the query also has text words; for numeric-only queries (e.g. postcode
             // prefixes like "949" or "800"), check the shard's dictionary so only shards that index them are asked.

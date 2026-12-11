@@ -1861,3 +1861,281 @@ fn adm_words_compaction_preserves_search_and_determinism() {
     assert!(!hits.is_empty(), "query combining street and state must match after AdmWords compaction");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn street_kind_equivalence_and_no_foreign_street_houses() {
+    // Issues #34 and #35:
+    // - "Mela-Köhler-Gasse 5, 1220 Wien" must rank "Mela-Köhler-Straße" first (street-kind swap), not
+    //   hand out house 5 from "Mela-Spira-Gasse" or "Köhlergasse".
+    // - "Wildgartenweg 7, Wien" must rank "Wildgartenallee 7" first and never hand out house 7 from
+    //   "Hainbuchenweg" (which only shares locality "Wildgarten" in adm and generic suffix "weg").
+    // - An unknown street ("Mela-Unbekannt-Gasse 5, 1220 Wien") must not hand out houses of other streets.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-street-kind", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::country_langs("at"));
+    // Issue #34 streets in 1220 Wien
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "living_street".into(),
+        names: vec!["Mela-Köhler-Straße".into()],
+        postcode: "1220".into(),
+        city: "Wien".into(),
+        district: "Donaustadt".into(),
+        cc: "at".into(),
+        lon: 16.50951,
+        lat: 48.22783,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 285181108,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Mela-Spira-Gasse".into()],
+        postcode: "1220".into(),
+        city: "Wien".into(),
+        district: "Donaustadt".into(),
+        cc: "at".into(),
+        lon: 16.51000,
+        lat: 48.22800,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 285181109,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Mela-Spira-Gasse".into(),
+        housenumber: "5".into(),
+        postcode: "1220".into(),
+        city: "Wien".into(),
+        district: "Donaustadt".into(),
+        cc: "at".into(),
+        lon: 16.51001,
+        lat: 48.22801,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Köhlergasse".into()],
+        postcode: "1180".into(),
+        city: "Wien".into(),
+        district: "Währing".into(),
+        cc: "at".into(),
+        lon: 16.33314,
+        lat: 48.22911,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 285181110,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Köhlergasse".into(),
+        housenumber: "5".into(),
+        postcode: "1180".into(),
+        city: "Wien".into(),
+        district: "Währing".into(),
+        cc: "at".into(),
+        lon: 16.33315,
+        lat: 48.22912,
+        ..Default::default()
+    });
+    // Issue #35 streets in 1120 Wien, locality "Wildgarten"
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "service".into(),
+        names: vec!["Wildgartenallee".into()],
+        postcode: "1120".into(),
+        city: "Wien".into(),
+        district: "Meidling".into(),
+        locality: "Wildgarten".into(),
+        cc: "at".into(),
+        lon: 16.2980,
+        lat: 48.1580,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 3001,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Wildgartenallee".into(),
+        housenumber: "7".into(),
+        postcode: "1120".into(),
+        city: "Wien".into(),
+        district: "Meidling".into(),
+        locality: "Wildgarten".into(),
+        cc: "at".into(),
+        lon: 16.2981,
+        lat: 48.1581,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "service".into(),
+        names: vec!["Hainbuchenweg".into()],
+        postcode: "1120".into(),
+        city: "Wien".into(),
+        district: "Meidling".into(),
+        locality: "Wildgarten".into(),
+        cc: "at".into(),
+        lon: 16.29755,
+        lat: 48.15777,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 3002,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Hainbuchenweg".into(),
+        housenumber: "7".into(),
+        postcode: "1120".into(),
+        city: "Wien".into(),
+        district: "Meidling".into(),
+        locality: "Wildgarten".into(),
+        cc: "at".into(),
+        lon: 16.29756,
+        lat: 48.15778,
+        ..Default::default()
+    });
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    // #34: Mela-Köhler-Gasse 5, 1220 Wien -> Mela-Köhler-Straße first, no fake houses
+    let hits = w.search(&Query {
+        q: "Mela-Köhler-Gasse 5, 1220 Wien".into(),
+        lon: Some(16.40),
+        lat: Some(48.19),
+        limit: 5,
+        typos: true,
+        ..Default::default()
+    });
+    assert!(!hits.is_empty());
+    let s = &w.shards[0];
+    assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some("Mela-Köhler-Straße"));
+    assert_eq!(hits[0].num, tachyon::format::NONE);
+    assert!(hits.iter().all(|h| h.num == tachyon::format::NONE), "unrelated streets must not hand out house 5");
+
+    // #35: Wildgartenweg 7, Wien -> Wildgartenallee 7 first, Hainbuchenweg must not hand out house 7
+    let hits = w.search(&Query {
+        q: "Wildgartenweg 7, Wien".into(),
+        lon: Some(16.2986),
+        lat: Some(48.1582),
+        limit: 5,
+        typos: true,
+        ..Default::default()
+    });
+    assert!(!hits.is_empty());
+    assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some("Wildgartenallee"));
+    assert_ne!(hits[0].num, tachyon::format::NONE);
+    assert!(
+        !hits.iter().any(|h| s.str(s.ent(h.ent).name).as_deref() == Some("Hainbuchenweg") && h.num != tachyon::format::NONE),
+        "Hainbuchenweg must not hand out house 7 for Wildgartenweg 7"
+    );
+
+    // #35: unknown street name must never return houses of other streets
+    let hits = w.search(&Query {
+        q: "Mela-Unbekannt-Gasse 5, 1220 Wien".into(),
+        lon: Some(16.40),
+        lat: Some(48.19),
+        limit: 5,
+        typos: true,
+        ..Default::default()
+    });
+    assert!(hits.iter().all(|h| h.num == tachyon::format::NONE), "unknown street must not return type=house hits");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nl_postcode_in_full_address_matches_exact_house() {
+    // Issue #36: "Croeselaan 18 3521 CB Utrecht Nederland" must parse "3521 CB" as a Dutch postcode,
+    // not a stray text word "cb", matching Croeselaan 18 (3521 CB) ahead of prominent POIs in other
+    // Utrecht postcode districts (Domkerk, 3512 JC).
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-nl-pc", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("nl", text::country_langs("nl"));
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "place_of_worship".into(),
+        names: vec!["Domkerk".into(), "Dom Church Utrecht".into()],
+        postcode: "3512 JC".into(),
+        city: "Utrecht".into(),
+        district: "Binnenstad".into(),
+        state: "Utrecht".into(),
+        cc: "nl".into(),
+        lon: 5.12245,
+        lat: 52.09086,
+        importance: 0.75,
+        osm_type: b'W',
+        osm_id: 1159618262,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "tertiary".into(),
+        names: vec!["Croeselaan".into()],
+        postcode: "3521 BL".into(),
+        city: "Utrecht".into(),
+        district: "Binnenstad".into(),
+        state: "Utrecht".into(),
+        cc: "nl".into(),
+        lon: 5.10797,
+        lat: 52.08537,
+        importance: 0.1,
+        osm_type: b'W',
+        osm_id: 1019660128,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Croeselaan".into(),
+        housenumber: "18".into(),
+        postcode: "3521 CB".into(),
+        city: "Utrecht".into(),
+        district: "Binnenstad".into(),
+        state: "Utrecht".into(),
+        cc: "nl".into(),
+        lon: 5.10893,
+        lat: 52.08591,
+        ..Default::default()
+    });
+    b.finish(&dir.join("nl.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let hits = w.search(&Query {
+        q: "Croeselaan 18 3521 CB Utrecht Nederland".into(),
+        limit: 1,
+        typos: true,
+        ..Default::default()
+    });
+    assert_eq!(hits.len(), 1);
+    let s = &w.shards[0];
+    let e = s.ent(hits[0].ent);
+    assert_eq!(s.str(e.name).as_deref(), Some("Croeselaan"));
+    assert_ne!(hits[0].num, tachyon::format::NONE);
+    assert_eq!(s.str(e.postcode).as_deref(), Some("3521 CB"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
