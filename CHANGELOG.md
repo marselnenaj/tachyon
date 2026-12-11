@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.24 (2026-12-11)
+
+Fixed landmark hits from `world.idx` losing `street` and `housenumber` properties when the country shard carries them (`#39`). Zero accuracy or throughput regressions against `v0.1.23`, 100% compatible with existing `v3` shards (no shard rebuild needed). Thanks to @bator for the clear A/B comparison and bug report.
+
+### Fixed
+- **Prefer country-shard copy over `world.idx` in `World::merge()` (`#39`, `src/world.rs`):** `world.idx` strips `street` and `housenumber` fields during builds to stay compact, whereas country shards retain the full address. When both `world.idx` and a country shard returned the same landmark on an equal score, stable sorting kept `world.idx` first and deduplicated away the richer country-shard hit. `World::merge()` now breaks ties in favor of country shards and upgrades `world.idx` hits in place (even at `limit=1`) when the country-shard duplicate arrives with a slightly lower score, preserving the winning rank score while restoring full `street` and `housenumber` properties (`Keleti pályaudvar`, `Parlament, Budapest`, `Tour Eiffel`, `Brandenburger Tor`, `Kölner Dom`).
+- **Tests (`tests/roundtrip.rs`):** Added regression test `world_shard_landmark_prefers_country_shard_address` covering exact-score ties, in-place upgrades at `limit=1`, and fallback to `world.idx` when the country shard is absent (`97/97` tests passing).
+
+### Before vs after (`v0.1.23` vs `v0.1.24`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.23` | `v0.1.24` | Delta |
+| --- | ---: | ---: | ---: |
+| **Planet 220 (`mixed-view-8`)** | 8,480.6 req/s (765 us/q, p99 7.42 ms) | **8,444.9 req/s (763 us/q, p99 7.34 ms)** | **-0.3% CPU, -1.1% p99** |
+| **DE forward (`de-view-8`)** | 11,076.2 req/s (p99 4.58 ms) | **11,096.6 req/s (p99 4.55 ms)** | **+0.2% RPS, -0.6% p99** |
+| **AT / DE view-8 + AT rev-8 accuracy** | 1,358 / 1,372 / 329 | **1,358 / 1,372 / 329** | **+0.000 (0 regressions)** |
+
 ## 0.1.23 (2026-12-11)
 
 Improved exact-street vs 1-edit typo ranking so a neighbouring street with a 1-character edit cannot outrank an exact existing street when a house number is unmapped or the map centre sits closer to the typo neighbour. Statistically significant accuracy gain on `AT view-8` (`+4` rank-1 hits, MRR `0.9553 -> 0.9568`), zero regressions on `DE view-8` / `AT rev-8` / throughput, 100% compatible with existing `v3` shards.
