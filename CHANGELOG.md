@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.16 (2026-12-11)
+
+Hot-path search, reverse, and SIMD performance release (-29.6% whole-planet search CPU, +18.3% planet throughput, -30.6% planet p99 latency, -14.1% reverse CPU, 0 accuracy regressions), ARM64 NEON typo/prefix SIMD support, and backwards-compatible `AdmWords` shard compaction (~220+ MB saved across the 220 planet shards).
+
+### Performance and compaction
+- **Search scoring and cache-hierarchy optimizations (`src/search.rs`, `src/format.rs`):**
+  - Added a 2048-bit L1-resident bit-filter in `Marks::get` to reject non-matching candidate tokens without touching the main slot table, and narrowed epoch stamps in `Marks`, `IdSet`, and `ClsCache` from `u32` to `u16` to halve cache footprint.
+  - Replaced single-entry stack caches for `e.class` and `e.adm` with bounded per-query thread-local caches: a direct-indexed `ClsCache` (capped at 4096 classes with uncached fallback) and a split 512-slot `AdmCache` (8 KB L1 metadata separated from float score arrays).
+  - Added two-stage software prefetching (`Shard::prefetch_ent`) across ascending candidate IDs in `Score` and a 1- and 2-byte inline varint fast-path in `format::get` with a `#[cold]` multi-byte slow-path.
+  - Skipped the `num_word` inner token check when no numeric query token exists in the shard dictionary.
+- **Hardware `POPCNT` and ARM64 NEON SIMD (`src/scan.rs`):**
+  - Switched the `x86_64` `avx2,popcnt,bmi1` typo and prefix scans from the serial `more_than` bit-clearing loop to hardware `count_ones()` (`POPCNT`).
+  - Added an `aarch64` NEON 16-lane length filter (`typo_neon` / `prefix_neon`) with hardware `cnt` popcount for ARM64 servers and Apple Silicon.
+- **Reverse geocoding hot-path (`src/world.rs`, `src/format.rs`):**
+  - Replaced SipHash `HashSet` in `RevScratch` with `FxHashSet`, reused an ascending `Shard::ent_cursor` across each grid cell, and compared squared planar metres (`dist_sq` / `seg_dist_sq`) inside the inner loop instead of per-house `cos()` + `hypot()` calls.
+- **Keep-alive HTTP buffer reuse (`src/serve.rs`):**
+  - Reused per-connection `head`, `line`, and `resp` buffers and sliced the request line without per-request allocations, while capping retained capacities (`resp > 64 KB`, `head`/`line > 4 KB`) after oversized responses.
+- **Backwards-compatible `AdmWords` shard compaction (`src/build.rs`):**
+  - Words whose total `AdmMem` bytes exceed `ADM_WORDS_WALK_CAP` (300 KB, such as country and state names repeated across tens of thousands of admin tuples and never walked by `Gather`) now store only their largest tuples until the sum exceeds `ADM_WORDS_WALK_CAP`. Preserves 100% `v3` compatibility, byte-reproducible builds, and identical search/Gather decisions while saving ~10.8 MB on `de.idx`, ~53.8 MB on `us.idx`, and ~220+ MB across all 220 planet shards.
+- **Docs:** Updated `README.md` and `docs/benchmark.md` planet footprint figures (`~10.6 GiB` across 220 prebuilt GHCR shards after `v0.1.13` house-number `osm_id`).
+
+### Before vs after (`v0.1.15` vs `v0.1.16`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.15` | `v0.1.16` | Delta |
+| --- | ---: | ---: | ---: |
+| **Planet 220 (`mixed-view-8`) throughput** | 7,138.7 req/s | **8,443.6 req/s** | **+18.3%** |
+| **Planet 220 (`mixed-view-8`) CPU / query** | 1,271 us/q | **895 us/q** | **-29.6%** |
+| **Planet 220 (`mixed-view-8`) p99 latency** | 11.78 ms | **8.18 ms** | **-30.6%** |
+| **DE forward (`de-view-8`) CPU / query** | 418 us/q | **341 us/q** | **-18.4%** |
+| **DE typo/half (`de-view-8`) CPU / query** | 678 us/q | **551 us/q** | **-18.8%** |
+| **AT reverse (`at-reverse-8`) CPU / query** | 200 us/q | **172 us/q** | **-14.1%** |
+| **DE shard size (rebuilt from same dump)** | 683.6 MB | **672.8 MB** | **-10.8 MB (~220+ MB planet)** |
+| **AT / DE forward + AT reverse accuracy** | 1,353 / 1,373 / 329 | **1,353 / 1,373 / 329** | **+0.000 (0 regressions)** |
+
 ## 0.1.15 (2026-12-10)
 
 Morsel-driven parallel `build --dump` pipeline (~2.3x to ~4x faster dump builds with byte-identical shards and built-in zstd/pzstd decompression) and kind-aware result deduplication so a street no longer suppresses a nearby same-named locality or station. Thanks to @weiserhase (Jan Keller, PR #31) and @heldchen (Thomas, #30).

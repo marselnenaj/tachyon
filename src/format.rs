@@ -100,8 +100,9 @@ pub fn put(mut v: u64, out: &mut Vec<u8>) {
 pub fn put_signed(v: i64, out: &mut Vec<u8>) {
     put(((v << 1) ^ (v >> 63)) as u64, out)
 }
-#[inline]
-pub fn get(b: &[u8], pos: &mut usize) -> u64 {
+#[cold]
+#[inline(never)]
+fn get_slow(b: &[u8], pos: &mut usize) -> u64 {
     let mut v = 0u64;
     let mut shift = 0u32;
     while *pos < b.len() {
@@ -116,6 +117,25 @@ pub fn get(b: &[u8], pos: &mut usize) -> u64 {
         shift += 7;
     }
     v
+}
+#[inline(always)]
+pub fn get(b: &[u8], pos: &mut usize) -> u64 {
+    let p = *pos;
+    if p < b.len() {
+        let x = b[p];
+        if x < 0x80 {
+            *pos = p + 1;
+            return x as u64;
+        }
+        if p + 1 < b.len() {
+            let y = b[p + 1];
+            if y < 0x80 {
+                *pos = p + 2;
+                return ((x & 0x7f) as u64) | ((y as u64) << 7);
+            }
+        }
+    }
+    get_slow(b, pos)
 }
 #[inline]
 pub fn get_signed(b: &[u8], pos: &mut usize) -> i64 {
@@ -1031,10 +1051,44 @@ impl Shard {
         let mut cur = (usize::MAX, 0, 0);
         self.ent_raw(id, None, &mut cur).0
     }
+    /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell).
+    #[inline]
+    pub fn ent_cursor(&self, id: u32, cursor: &mut (usize, usize, usize)) -> Ent<'_> {
+        self.ent_raw(id, None, cursor).0
+    }
     /// Decodes entry `id` and its tokens in one pass, advancing `cursor` (`(block, entry_in_block, byte_off)`)
     /// when called on ascending `id`s so consecutive entries of one `ENT_BLOCK` are walked once.
     pub fn ent_tokens(&self, id: u32, toks: &mut [u32; 96], cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
         self.ent_raw(id, Some(toks), cursor)
+    }
+    /// Two-stage software prefetch for ascending candidate scoring: warms `EntBlocks` for `far_id` and
+    /// `EntData` for `near_id` into L1 so random accesses across large shards overlap DRAM latency.
+    #[inline(always)]
+    pub fn prefetch_ent(&self, near_id: u32, far_id: u32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let blocks: &[u64] = cast(self.s(Sec::EntBlocks));
+            let data = self.s(Sec::EntData);
+            let fblk = far_id as usize / ENT_BLOCK;
+            if fblk < blocks.len() {
+                unsafe { _mm_prefetch(blocks.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
+            }
+            let nblk = near_id as usize / ENT_BLOCK;
+            if nblk < blocks.len() {
+                let off = blocks[nblk] as usize;
+                if off < data.len() {
+                    unsafe { _mm_prefetch(data.as_ptr().add(off) as *const i8, _MM_HINT_T0) };
+                    if off + 64 < data.len() {
+                        unsafe { _mm_prefetch(data.as_ptr().add(off + 64) as *const i8, _MM_HINT_T0) };
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (near_id, far_id);
+        }
     }
     #[inline]
     fn ent_raw(&self, id: u32, mut out_toks: Option<&mut [u32; 96]>, cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {

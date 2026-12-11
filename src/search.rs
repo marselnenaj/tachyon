@@ -27,6 +27,9 @@ pub const MAX_WORDS: usize = 16;
 const CAP_BYTES: usize = 16_000;
 /// When every word is common, another word's lists are walked up to this many bytes.
 const COMMON_WALK: usize = 150_000;
+/// Maximum `AdmMem` byte sum for which `Gather` will ever walk a word's `AdmWords` place list (`2 * COMMON_WALK`).
+/// `build.rs` prunes oversized country/state words down to the smallest subset exceeding this threshold.
+pub(crate) const ADM_WORDS_WALK_CAP: usize = 2 * COMMON_WALK;
 /// How many entries of a common word are held as a set to meet another word's entries.
 const SET_IDS: usize = 60_000;
 /// A word's posting lists are walked in full to meet another word's places up to this many bytes.
@@ -70,28 +73,33 @@ pub struct Hit {
 // the dictionary words of this query, by word number: how well each query word means it
 struct Marks {
     key: Vec<u32>,
-    stamp: Vec<u32>,
+    /// 16-bit epoch stamps (16 KB total, fits in L1 cache; misses never touch `key`)
+    stamp: Vec<u16>,
+    /// 2048-bit L1-resident bit-filter: rejects >95% of non-matching candidate tokens in ~1 ns
+    bloom: [u64; 32],
     row: Vec<[f32; MAX_WORDS]>,
-    epoch: u32,
+    epoch: u16,
     used: usize,
 }
 impl Marks {
     fn new() -> Marks {
-        Marks { key: vec![0; MARKS], stamp: vec![0; MARKS], row: vec![[0.0; MAX_WORDS]; MARKS], epoch: 0, used: 0 }
+        Marks { key: vec![0; MARKS], stamp: vec![0; MARKS], bloom: [0; 32], row: vec![[0.0; MAX_WORDS]; MARKS], epoch: 0, used: 0 }
     }
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamp.iter_mut().for_each(|x| *x = 0);
+            self.stamp.fill(0);
             self.epoch = 1;
         }
+        self.bloom = [0; 32];
         self.used = 0;
     }
-    #[inline]
-    fn slot(&self, id: u32) -> (usize, bool) {
-        let mut i = (id.wrapping_mul(0x9E37_79B1) >> 19) as usize & (MARKS - 1);
+    #[inline(always)]
+    fn slot(&self, id: u32, h: u32) -> (usize, bool) {
+        let mut i = (h >> 19) as usize & (MARKS - 1);
+        let ep = self.epoch;
         loop {
-            if self.stamp[i] != self.epoch {
+            if self.stamp[i] != ep {
                 return (i, false);
             }
             if self.key[i] == id {
@@ -101,7 +109,8 @@ impl Marks {
         }
     }
     fn add(&mut self, id: u32, word: usize, score: f32) -> bool {
-        let (i, found) = self.slot(id);
+        let h = id.wrapping_mul(0x9E37_79B1);
+        let (i, found) = self.slot(id, h);
         if !found {
             if self.used >= MARKS / 2 {
                 return false;
@@ -109,23 +118,31 @@ impl Marks {
             self.used += 1;
             self.stamp[i] = self.epoch;
             self.key[i] = id;
+            let b = (h >> 21) as usize & 2047;
+            self.bloom[b >> 6] |= 1u64 << (b & 63);
             self.row[i] = [0.0; MAX_WORDS];
         }
         let r = &mut self.row[i][word];
         *r = r.max(score);
         true
     }
-    #[inline]
+    #[inline(always)]
     fn get(&self, id: u32) -> Option<&[f32; MAX_WORDS]> {
-        let (i, found) = self.slot(id);
+        let h = id.wrapping_mul(0x9E37_79B1);
+        let b = (h >> 21) as usize & 2047;
+        if (self.bloom[b >> 6] & (1u64 << (b & 63))) == 0 {
+            return None;
+        }
+        let (i, found) = self.slot(id, h);
         found.then(|| &self.row[i])
     }
 }
 // a set of entry numbers, emptied by raising a counter
 struct IdSet {
     key: Vec<u32>,
-    stamp: Vec<u32>,
-    epoch: u32,
+    /// 16-bit epoch stamps (256 KB vs 512 KB u32; 32 stamps per cache line, misses never touch `key`)
+    stamp: Vec<u16>,
+    epoch: u16,
     used: usize,
 }
 const SET: usize = 1 << 17;
@@ -137,16 +154,17 @@ impl IdSet {
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamp.iter_mut().for_each(|x| *x = 0);
+            self.stamp.fill(0);
             self.epoch = 1;
         }
         self.used = 0;
     }
-    #[inline]
+    #[inline(always)]
     fn slot(&self, id: u32) -> (usize, bool) {
         let mut i = (id.wrapping_mul(0x9E37_79B1) >> 15) as usize & (SET - 1);
+        let ep = self.epoch;
         loop {
-            if self.stamp[i] != self.epoch {
+            if self.stamp[i] != ep {
                 return (i, false);
             }
             if self.key[i] == id {
@@ -155,6 +173,7 @@ impl IdSet {
             i = (i + 1) & (SET - 1);
         }
     }
+    #[inline]
     fn add(&mut self, id: u32) {
         if self.used >= SET_MAX {
             return;
@@ -166,9 +185,81 @@ impl IdSet {
             self.used += 1;
         }
     }
-    #[inline]
+    #[inline(always)]
     fn has(&self, id: u32) -> bool {
         self.slot(id).1
+    }
+}
+const ADM_CACHE: usize = 512;
+#[derive(Clone, Copy)]
+struct AdmMeta {
+    stamp: u16,
+    has_any: u8,
+    _pad: u8,
+    adm: u32,
+    near_exact: u32,
+    all_exact: u32,
+}
+impl Default for AdmMeta {
+    fn default() -> Self {
+        AdmMeta { stamp: 0, has_any: 0, _pad: 0, adm: NONE, near_exact: 0, all_exact: 0 }
+    }
+}
+#[derive(Clone, Copy)]
+struct AdmScores {
+    nb: [f32; MAX_WORDS],
+    fb: [f32; MAX_WORDS],
+}
+impl Default for AdmScores {
+    fn default() -> Self {
+        AdmScores { nb: [0.0; MAX_WORDS], fb: [0.0; MAX_WORDS] }
+    }
+}
+const CLS_CACHE_CAP: usize = 4096;
+struct ClsCache {
+    stamp: Vec<u16>,
+    any: Vec<u8>,
+    cm: Vec<u32>,
+    cb: Vec<[f32; MAX_WORDS]>,
+    epoch: u16,
+}
+impl ClsCache {
+    fn new() -> ClsCache {
+        ClsCache { stamp: Vec::new(), any: Vec::new(), cm: Vec::new(), cb: Vec::new(), epoch: 0 }
+    }
+    fn reset(&mut self, n: usize) {
+        let cap = n.min(CLS_CACHE_CAP);
+        if self.stamp.len() < cap {
+            self.stamp.resize(cap, 0);
+            self.any.resize(cap, 0);
+            self.cm.resize(cap, 0);
+            self.cb.resize(cap, [0.0; MAX_WORDS]);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+    }
+}
+struct AdmCache {
+    /// 8 KB L1-resident metadata table; misses and non-matching towns never load `scores`
+    meta: Vec<AdmMeta>,
+    scores: Vec<AdmScores>,
+    epoch: u16,
+}
+impl AdmCache {
+    fn new() -> AdmCache {
+        AdmCache { meta: vec![AdmMeta::default(); ADM_CACHE], scores: vec![AdmScores::default(); ADM_CACHE], epoch: 0 }
+    }
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for m in &mut self.meta {
+                m.stamp = 0;
+            }
+            self.epoch = 1;
+        }
     }
 }
 type PostcodeMap = std::collections::HashMap<u32, String, std::hash::BuildHasherDefault<crate::memo::Fx>>;
@@ -180,6 +271,8 @@ struct Scratch {
     hits: Vec<(Hit, u32, u8)>,
     postcodes: PostcodeMap,
     class_ok: Vec<u8>,
+    cls_cache: ClsCache,
+    adm_cache: AdmCache,
 }
 impl Scratch {
     fn new() -> Scratch {
@@ -191,6 +284,8 @@ impl Scratch {
             hits: Vec::with_capacity(256),
             postcodes: Default::default(),
             class_ok: Vec::new(),
+            cls_cache: ClsCache::new(),
+            adm_cache: AdmCache::new(),
         }
     }
 }
@@ -863,6 +958,10 @@ fn run(
         class_ok.clear();
         class_ok.resize(s.n_classes(), 0);
     }
+    let cls_cache = &mut sc.cls_cache;
+    cls_cache.reset(s.n_classes());
+    let adm_cache = &mut sc.adm_cache;
+    adm_cache.reset();
     let m = &mut sc.marks;
     let set = &mut sc.set;
     let cands = &mut sc.cands;
@@ -909,6 +1008,7 @@ fn run(
     // a number that is part of a name ("5th Avenue", "Straße des 17. Juni")
     let dict = s.dict();
     let num_word: Vec<u32> = nums.iter().map(|n| dict.find(&n.0).unwrap_or(NONE)).collect();
+    let has_num_word = num_word.iter().any(|&w| w != NONE);
     let (plo, phi) = exp[nt - 1].range;
     let pchars = exp[nt - 1].chars;
     let begins = |t: u32| -> f32 {
@@ -1169,11 +1269,11 @@ fn run(
         }
     }
     let mut cursor = (usize::MAX, 0usize, 0usize);
-    // 1-entry stack caches for `e.adm` and `e.class` scoring: consecutive candidates in the same town or of the
-    // same class skip varints & hash probes
-    let mut adm_cache: (u32, [f32; MAX_WORDS], [f32; MAX_WORDS], u32, u32) = (NONE, [0.0; MAX_WORDS], [0.0; MAX_WORDS], 0, 0);
-    let mut cls_cache: (u32, [f32; MAX_WORDS], u32, bool) = (NONE, [0.0; MAX_WORDS], 0, false);
-    for &id in cands.iter() {
+    let ncands = cands.len();
+    for (ci, &id) in cands.iter().enumerate() {
+        if ci + 4 < ncands {
+            s.prefetch_ent(cands[ci + 4], cands[(ci + 12).min(ncands - 1)]);
+        }
         let (e, n) = s.ent_tokens(id, &mut toks, &mut cursor);
         // Apply Photon filter before token/adm/house scoring so excluded layers and tags never crowd out
         // matching hits or waste scoring work.
@@ -1242,7 +1342,7 @@ fn run(
             };
             let pre = begins(t);
             let row = m.get(t);
-            if j < nn {
+            if has_num_word && j < nn {
                 for (k, &word) in num_word.iter().enumerate().take(32) {
                     if word == t {
                         num_named |= 1 << k;
@@ -1295,11 +1395,58 @@ fn run(
                 }
             }
         }
-        // what its kind is called (single pass over class words, 1-entry cached across consecutive equal classes)
-        if cls_cache.0 != e.class {
-            let mut cb = [0.0f32; MAX_WORDS];
+        // what its kind is called (decoded at most once per class per query via bounded epoch-stamped table)
+        let cid = e.class as usize;
+        let mut cls = [false; MAX_WORDS];
+        let any_cls;
+        if cid < cls_cache.stamp.len() {
+            if cls_cache.stamp[cid] != cls_cache.epoch {
+                let mut cb = [0.0f32; MAX_WORDS];
+                let mut cm = 0u32;
+                let mut any = false;
+                s.class(e.class).words(|t| {
+                    let pre = begins(t);
+                    let row = m.get(t);
+                    if row.is_none() && pre == 0.0 {
+                        return;
+                    }
+                    for i in 0..nt {
+                        let mut r = row.map_or(0.0, |r| r[i]);
+                        if i == nt - 1 {
+                            r = r.max(pre);
+                        }
+                        if r > 0.0 {
+                            any = true;
+                            cb[i] = cb[i].max(r * 0.8);
+                            if (r >= 0.85 || (i == nt - 1 && pre > 0.0 && exp[i].chars >= 4.0)) && i < 32 {
+                                cm |= 1 << i;
+                            }
+                        }
+                    }
+                });
+                cls_cache.stamp[cid] = cls_cache.epoch;
+                cls_cache.any[cid] = any as u8;
+                cls_cache.cm[cid] = cm;
+                if any {
+                    cls_cache.cb[cid] = cb;
+                }
+            }
+            let cls_cm = cls_cache.cm[cid];
+            any_cls = cls_cm != 0;
+            if cls_cache.any[cid] != 0 {
+                by_name = true;
+                let cb = &cls_cache.cb[cid];
+                for i in 0..nt {
+                    if cb[i] > 0.0 {
+                        best[i] = best[i].max(cb[i]);
+                    }
+                    if i < 32 && cls_cm & (1 << i) != 0 {
+                        cls[i] = true;
+                    }
+                }
+            }
+        } else {
             let mut cm = 0u32;
-            let mut any = false;
             s.class(e.class).words(|t| {
                 let pre = begins(t);
                 let row = m.get(t);
@@ -1312,28 +1459,16 @@ fn run(
                         r = r.max(pre);
                     }
                     if r > 0.0 {
-                        any = true;
-                        cb[i] = cb[i].max(r * 0.8);
+                        by_name = true;
+                        best[i] = best[i].max(r * 0.8);
                         if (r >= 0.85 || (i == nt - 1 && pre > 0.0 && exp[i].chars >= 4.0)) && i < 32 {
                             cm |= 1 << i;
+                            cls[i] = true;
                         }
                     }
                 }
             });
-            cls_cache = (e.class, cb, cm, any);
-        }
-        let mut cls = [false; MAX_WORDS];
-        let any_cls = cls_cache.2 != 0;
-        if cls_cache.3 {
-            by_name = true;
-            for i in 0..nt {
-                if cls_cache.1[i] > 0.0 {
-                    best[i] = best[i].max(cls_cache.1[i]);
-                }
-                if i < 32 && cls_cache.2 & (1 << i) != 0 {
-                    cls[i] = true;
-                }
-            }
+            any_cls = cm != 0;
         }
         let kind_hit = any_cls && nums.is_empty() && cls[..nt].iter().all(|&c| c);
         // the kind and a town ("Apotheke Mödling"): words for what it is, the others where it lies (not its name)
@@ -1345,10 +1480,13 @@ fn run(
         let mut adm_near_exact = 0u32;
         let mut adm_all_exact = 0u32;
         if e.adm != NONE && (nt >= 2 || best[..nt].iter().any(|&b| b <= 0.0)) {
-            if adm_cache.0 != e.adm {
+            let slot_idx = (e.adm.wrapping_mul(0x9E37_79B1) >> 23) as usize & (ADM_CACHE - 1);
+            let meta = &mut adm_cache.meta[slot_idx];
+            if meta.stamp != adm_cache.epoch || meta.adm != e.adm {
                 let a = s.adm(e.adm);
                 let (mut nb, mut fb) = ([0.0f32; MAX_WORDS], [0.0f32; MAX_WORDS]);
                 let (mut ne, mut fe) = (0u32, 0u32);
+                let mut has_any = false;
                 a.near(|t| {
                     let pre = begins(t);
                     let row = m.get(t);
@@ -1361,6 +1499,7 @@ fn run(
                             r = r.max(pre);
                         }
                         if r > 0.0 {
+                            has_any = true;
                             nb[i] = nb[i].max(r);
                             if r >= 0.999 && i < 32 {
                                 ne |= 1 << i;
@@ -1380,6 +1519,7 @@ fn run(
                             r = r.max(pre);
                         }
                         if r > 0.0 {
+                            has_any = true;
                             fb[i] = fb[i].max(r);
                             if r >= 0.999 && i < 32 {
                                 fe |= 1 << i;
@@ -1387,17 +1527,27 @@ fn run(
                         }
                     }
                 });
-                adm_cache = (e.adm, nb, fb, ne, ne | fe);
-            }
-            let far_role = if e.kind == 0 { 0.7 } else { FAR_ROLE };
-            adm_near_exact = adm_cache.3;
-            adm_all_exact = adm_cache.4;
-            for i in 0..nt {
-                if adm_cache.1[i] > 0.0 {
-                    best[i] = best[i].max(adm_cache.1[i] * 0.7);
+                meta.stamp = adm_cache.epoch;
+                meta.adm = e.adm;
+                meta.near_exact = ne;
+                meta.all_exact = ne | fe;
+                meta.has_any = has_any as u8;
+                if has_any {
+                    adm_cache.scores[slot_idx] = AdmScores { nb, fb };
                 }
-                if adm_cache.2[i] > 0.0 {
-                    best[i] = best[i].max(adm_cache.2[i] * far_role);
+            }
+            adm_near_exact = meta.near_exact;
+            adm_all_exact = meta.all_exact;
+            if meta.has_any != 0 {
+                let sc = &adm_cache.scores[slot_idx];
+                let far_role = if e.kind == 0 { 0.7 } else { FAR_ROLE };
+                for i in 0..nt {
+                    if sc.nb[i] > 0.0 {
+                        best[i] = best[i].max(sc.nb[i] * 0.7);
+                    }
+                    if sc.fb[i] > 0.0 {
+                        best[i] = best[i].max(sc.fb[i] * far_role);
+                    }
                 }
             }
         }

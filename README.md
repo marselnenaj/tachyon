@@ -4,9 +4,9 @@
 
 A world geocoder in a single Rust binary. No JVM, no OpenSearch, no database beside it. Drop-in [Photon](https://github.com/komoot/photon) API.
 
-Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet fits in **9.57 GiB** on disk, sustains **3,250 req/s on 8 GB RAM**, and still holds **625 req/s inside a hard 2 GB RAM cap** with zero OOM kills.
+Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet fits in **~10.6 GiB** on disk (220 prebuilt shards on GHCR), sustains **3,250 req/s on 8 GB RAM**, and still holds **625 req/s inside a hard 2 GB RAM cap** with zero OOM kills.
 
-General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **10.3x**, lifts planet throughput by **more than 65x**, and beats Photon's accuracy in every country I tested.
+General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **more than 9x**, lifts planet throughput by **more than 65x**, and beats Photon's accuracy in every country I tested.
 
 ---
 

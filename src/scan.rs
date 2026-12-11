@@ -26,6 +26,58 @@ fn block_bits(lens: &[u8], a: u8, span: u8) -> u32 {
     bits
 }
 
+/// Hardware POPCNT variant of `typo_body` (used when `popcnt` or ARM64 `cnt` is available).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn typo_body_popcnt(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+    if b < a || lo >= hi {
+        return;
+    }
+    let span = b - a;
+    let maxd32 = maxd as u32;
+    let maxp32 = (3 * maxd) as u32;
+    let mut base = lo;
+    while base < hi {
+        let end = (base + 32).min(hi);
+        let mut bits = block_bits(&lens[base..end], a, span);
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let m = masks[i];
+            if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (qp & !pairs[i]).count_ones() > maxp32 {
+                continue;
+            }
+            out.push(i as u32);
+        }
+        base = end;
+    }
+}
+
+/// Hardware POPCNT variant of `prefix_body`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn prefix_body_popcnt(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+    if longer == u8::MAX || lo >= hi {
+        return;
+    }
+    let a = longer + 1;
+    let span = u8::MAX - a;
+    let mut base = lo;
+    while base < hi {
+        let end = (base + 32).min(hi);
+        let mut bits = block_bits(&lens[base..end], a, span);
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if (qm & !masks[i]).count_ones() > 1 || (qp & !pairs[i]).count_ones() > 3 {
+                continue;
+            }
+            out.push(i as u32);
+        }
+        base = end;
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn typo_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
@@ -78,14 +130,101 @@ fn prefix_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, 
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn typo_avx2(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
-    typo_body(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
+    typo_body_popcnt(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn prefix_avx2(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
-    prefix_body(lens, masks, pairs, lo, hi, longer, qm, qp, out)
+    prefix_body_popcnt(lens, masks, pairs, lo, hi, longer, qm, qp, out)
+}
+
+/// ARM64 NEON 16-lane length filter + hardware `cnt` popcount.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_block_bits16(ptr: *const u8, va: std::arch::aarch64::uint8x16_t, vspan: std::arch::aarch64::uint8x16_t, vbit: std::arch::aarch64::uint8x16_t) -> u16 {
+    use std::arch::aarch64::*;
+    let v = vld1q_u8(ptr);
+    let diff = vsubq_u8(v, va);
+    let ok = vcleq_u8(diff, vspan);
+    let masked = vandq_u8(ok, vbit);
+    let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+    let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+    lo | (hi << 8)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn typo_neon(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+    use std::arch::aarch64::*;
+    if b < a || lo >= hi {
+        return;
+    }
+    let span = b - a;
+    let maxd32 = maxd as u32;
+    let maxp32 = (3 * maxd) as u32;
+    let va = vdupq_n_u8(a);
+    let vspan = vdupq_n_u8(span);
+    let bit_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let vbit = vld1q_u8(bit_arr.as_ptr());
+    let mut base = lo;
+    while base + 16 <= hi {
+        let mut bits = neon_block_bits16(lens.as_ptr().add(base), va, vspan, vbit) as u32;
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let m = masks[i];
+            if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (qp & !pairs[i]).count_ones() > maxp32 {
+                continue;
+            }
+            out.push(i as u32);
+        }
+        base += 16;
+    }
+    if base < hi {
+        typo_body_popcnt(lens, masks, pairs, base, hi, a, b, qm, qp, maxd, out);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefix_neon(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+    use std::arch::aarch64::*;
+    if longer == u8::MAX || lo >= hi {
+        return;
+    }
+    let a = longer + 1;
+    let span = u8::MAX - a;
+    let va = vdupq_n_u8(a);
+    let vspan = vdupq_n_u8(span);
+    let bit_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let vbit = vld1q_u8(bit_arr.as_ptr());
+    let mut base = lo;
+    while base + 16 <= hi {
+        let mut bits = neon_block_bits16(lens.as_ptr().add(base), va, vspan, vbit) as u32;
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if (qm & !masks[i]).count_ones() > 1 || (qp & !pairs[i]).count_ones() > 3 {
+                continue;
+            }
+            out.push(i as u32);
+        }
+        base += 16;
+    }
+    if base < hi {
+        prefix_body_popcnt(lens, masks, pairs, base, hi, longer, qm, qp, out);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn fast_neon() -> bool {
+    use std::sync::OnceLock;
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| std::env::var_os("TACHYON_NO_SIMD").is_none() && std::env::var_os("ORTOLAN_NO_SIMD").is_none())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -109,6 +248,11 @@ pub fn typo(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: 
         // SAFETY: the processor has AVX2, POPCNT and BMI1 (checked once above)
         return unsafe { typo_avx2(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if fast_neon() {
+        // SAFETY: NEON is mandatory on aarch64
+        return unsafe { typo_neon(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out) };
+    }
     typo_body(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
 }
 
@@ -120,6 +264,11 @@ pub fn prefix(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, l
     if fast() {
         // SAFETY: as above
         return unsafe { prefix_avx2(lens, masks, pairs, lo, hi, longer, qm, qp, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if fast_neon() {
+        // SAFETY: NEON is mandatory on aarch64
+        return unsafe { prefix_neon(lens, masks, pairs, lo, hi, longer, qm, qp, out) };
     }
     prefix_body(lens, masks, pairs, lo, hi, longer, qm, qp, out)
 }

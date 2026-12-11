@@ -1510,15 +1510,8 @@ impl Builder {
                 off.push(w.len() as u32);
                 w.end();
                 w.section_u32(Sec::AdmOff, &off)?;
-                // which tuples a word names, and which entries lie in a tuple: "Hauptstraße" in "Hanau" without looking at
-                // every Hauptstraße of the country
-                let mut named: Vec<u64> = Vec::new();
-                for (a, (near, far)) in adm_words.iter().enumerate() {
-                    named.extend(near.iter().chain(far).map(|&t| (t as u64) << 32 | a as u64));
-                }
-                named.sort_unstable();
-                w.section_u64(Sec::AdmWords, &named)?;
-                drop(named);
+                // Build AdmMem + AdmMemOff first so we know each adm tuple's exact byte weight when pruning
+                // oversized country/state words in AdmWords.
                 let mut mem_at = vec![0u32; adms.len() + 1];
                 for d in &drafts {
                     mem_at[d.adm as usize + 1] += 1;
@@ -1532,10 +1525,10 @@ impl Builder {
                     mem[fill[d.adm as usize] as usize] = i as u32;
                     fill[d.adm as usize] += 1;
                 }
-                let mut off = Vec::with_capacity(adms.len() + 1);
+                let mut mem_off = Vec::with_capacity(adms.len() + 1);
                 w.begin(Sec::AdmMem)?;
                 for a in 0..adms.len() {
-                    off.push(w.len() as u32);
+                    mem_off.push(w.len() as u32);
                     buf.clear();
                     let mut last = 0;
                     for &e in &mem[mem_at[a] as usize..mem_at[a + 1] as usize] {
@@ -1544,10 +1537,70 @@ impl Builder {
                     }
                     w.write(&buf)?;
                 }
-                off.push(w.len() as u32);
+                mem_off.push(w.len() as u32);
                 w.end();
-                w.section_u32(Sec::AdmMemOff, &off)?;
+                w.section_u32(Sec::AdmMemOff, &mem_off)?;
                 drop(mem);
+
+                // which tuples a word names, and which entries lie in a tuple: "Hauptstraße" in "Hanau" without looking at
+                // every Hauptstraße of the country. Words whose total AdmMem bytes exceed `ADM_WORDS_WALK_CAP`
+                // (e.g. country/state names repeated across tens of thousands of adm tuples) are never walked by
+                // Gather, so keeping only the largest tuples until their sum exceeds `ADM_WORDS_WALK_CAP` preserves
+                // exact search/Gather decisions and full v3 compatibility while saving ~200+ MB across the planet.
+                let mut named: Vec<u64> = Vec::new();
+                for (a, (near, far)) in adm_words.iter().enumerate() {
+                    named.extend(near.iter().chain(far).map(|&t| (t as u64) << 32 | a as u64));
+                }
+                named.sort_unstable();
+                named.dedup();
+                let mut pruned: Vec<u64> = Vec::with_capacity(named.len());
+                let mut kept_adms: Vec<u32> = Vec::new();
+                let walk_cap = crate::search::ADM_WORDS_WALK_CAP;
+                let mut idx = 0;
+                while idx < named.len() {
+                    let word = named[idx] >> 32;
+                    let mut end = idx + 1;
+                    while end < named.len() && (named[end] >> 32) == word {
+                        end += 1;
+                    }
+                    let mut total = 0usize;
+                    for &v in &named[idx..end] {
+                        let a = v as u32 as usize;
+                        total = total.saturating_add((mem_off[a + 1] - mem_off[a]) as usize);
+                        if total > walk_cap {
+                            break;
+                        }
+                    }
+                    if total <= walk_cap {
+                        pruned.extend_from_slice(&named[idx..end]);
+                    } else {
+                        kept_adms.clear();
+                        kept_adms.extend(named[idx..end].iter().map(|&v| v as u32));
+                        kept_adms.sort_unstable_by(|&a, &b| {
+                            let sa = mem_off[a as usize + 1] - mem_off[a as usize];
+                            let sb = mem_off[b as usize + 1] - mem_off[b as usize];
+                            sb.cmp(&sa).then_with(|| a.cmp(&b))
+                        });
+                        let mut sum = 0usize;
+                        let mut take = 0usize;
+                        for &a in &kept_adms {
+                            sum = sum.saturating_add((mem_off[a as usize + 1] - mem_off[a as usize]) as usize);
+                            take += 1;
+                            if sum > walk_cap {
+                                break;
+                            }
+                        }
+                        kept_adms.truncate(take);
+                        kept_adms.sort_unstable();
+                        for &a in &kept_adms {
+                            pruned.push((word << 32) | a as u64);
+                        }
+                    }
+                    idx = end;
+                }
+                w.section_u64(Sec::AdmWords, &pruned)?;
+                drop(named);
+                drop(pruned);
                 Ok(w)
             }),
             Box::new(|| {

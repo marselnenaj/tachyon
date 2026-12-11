@@ -16,9 +16,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
+type FxSet<T> = HashSet<T, std::hash::BuildHasherDefault<crate::memo::Fx>>;
+
 struct RevScratch {
     found: Vec<(f64, f64, Hit)>,
-    seen: HashSet<(u16, u32)>,
+    seen: FxSet<(u16, u32)>,
     pts: Vec<(i32, i32)>,
     class_ok: Vec<u8>,
     kbuf: String,
@@ -29,7 +31,7 @@ impl RevScratch {
     fn new() -> Self {
         Self {
             found: Vec::with_capacity(256),
-            seen: HashSet::with_capacity(1024),
+            seen: FxSet::with_capacity_and_hasher(1024, Default::default()),
             pts: Vec::with_capacity(64),
             class_ok: Vec::new(),
             kbuf: String::with_capacity(32),
@@ -710,16 +712,23 @@ impl World {
             }
         };
         let max_d = radius_km * 1000.0;
+        let max_d_sq = max_d * max_d;
         let cos_lat = lat.to_radians().cos().max(0.05);
-        let seg_dist = |ax: f64, ay: f64, bx: f64, by: f64| -> (f64, i32, i32) {
-            let kx = 111_320.0 * cos_lat;
-            let ky = 110_540.0;
+        let kx = 111_320.0 * cos_lat;
+        let ky = 110_540.0;
+        let dist_sq = |px: f64, py: f64| -> f64 {
+            let dx = (px - lon) * kx;
+            let dy = (py - lat) * ky;
+            dx * dx + dy * dy
+        };
+        let seg_dist_sq = |ax: f64, ay: f64, bx: f64, by: f64| -> (f64, i32, i32) {
             let (dx, dy) = ((bx - ax) * kx, (by - ay) * ky);
             let len_sq = dx * dx + dy * dy;
             let t = if len_sq == 0.0 { 0.0 } else { (((lon - ax) * kx * dx + (lat - ay) * ky * dy) / len_sq).clamp(0.0, 1.0) };
             let (cx, cy) = (ax + t * (bx - ax), ay + t * (by - ay));
-            let d = ((lon - cx) * kx).hypot((lat - cy) * ky);
-            (d, (cx * UNIT).round() as i32, (cy * UNIT).round() as i32)
+            let ex = (lon - cx) * kx;
+            let ey = (lat - cy) * ky;
+            (ex * ex + ey * ey, (cx * UNIT).round() as i32, (cy * UNIT).round() as i32)
         };
         let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
         let rings_x = ((radius_km / (1.113 * cos_lat)).ceil() as i32).clamp(0, 12);
@@ -733,7 +742,7 @@ impl World {
                 sc.found.clear();
             }
             if sc.seen.capacity() > 65_536 {
-                sc.seen = HashSet::with_capacity(1024);
+                sc.seen = FxSet::with_capacity_and_hasher(1024, Default::default());
             } else {
                 sc.seen.clear();
             }
@@ -771,6 +780,7 @@ impl World {
                             if seen_ent.len() >= MAX_REVERSE_VISITED {
                                 break 'shards;
                             }
+                            let mut ent_cur = (usize::MAX, 0usize, 0usize);
                             s.cell(cx + dx, cy + dy, |id| {
                                 if seen_ent.len() >= MAX_REVERSE_VISITED {
                                     return;
@@ -778,7 +788,7 @@ impl World {
                                 if !seen_ent.insert((i as u16, id)) {
                                     return;
                                 }
-                                let e = s.ent(id);
+                                let e = s.ent_cursor(id, &mut ent_cur);
                                 let mut entry_ok = allow_atype[ent_atype(&e)];
                                 let mut cc_ok: Option<bool> = None;
                                 if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
@@ -819,38 +829,40 @@ impl World {
                                 if !entry_ok && !want_nums {
                                     return;
                                 }
-                                let mut m = f64::INFINITY;
+                                let mut m_sq = f64::INFINITY;
                                 let (mut hx, mut hy) = (e.x, e.y);
                                 if entry_ok || !addr_mode {
-                                    m = search::metres(lon, lat, e.lon(), e.lat());
+                                    m_sq = dist_sq(e.lon(), e.lat());
                                     if e.kind == 1 {
                                         s.geom(id, e.x, e.y, pts, |line| {
                                             for seg in line.windows(2) {
-                                                let (d, sx, sy) = seg_dist(
+                                                let (d_sq, sx, sy) = seg_dist_sq(
                                                     seg[0].0 as f64 / UNIT,
                                                     seg[0].1 as f64 / UNIT,
                                                     seg[1].0 as f64 / UNIT,
                                                     seg[1].1 as f64 / UNIT,
                                                 );
-                                                if d < m {
-                                                    (m, hx, hy) = (d, sx, sy);
+                                                if d_sq < m_sq {
+                                                    (m_sq, hx, hy) = (d_sq, sx, sy);
                                                 }
                                             }
                                         });
                                     }
                                 }
-                                if entry_ok && m <= max_d {
+                                if entry_ok && m_sq <= max_d_sq {
+                                    let m = m_sq.sqrt();
                                     let rank = if e.kind == 1 { m + STREET_BIAS_M } else { m };
                                     found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, score: 0.0, x: hx, y: hy }));
                                 }
                                 // a street's houses lie around its line or point: `layer=address` collects every
                                 // house number within `radius` regardless of street centroid distance or per-street
                                 // cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)` nearest houses
-                                if want_nums && (addr_mode || m < 3000.0) {
+                                if want_nums && (addr_mode || m_sq < 9_000_000.0) {
                                     if addr_mode {
                                         s.nums(&e, |k, n| {
-                                            let d = search::metres(lon, lat, n.x as f64 / UNIT, n.y as f64 / UNIT);
-                                            if d <= max_d {
+                                            let d_sq = dist_sq(n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                            if d_sq <= max_d_sq {
+                                                let d = d_sq.sqrt();
                                                 found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x: n.x, y: n.y }));
                                             }
                                             true
@@ -860,21 +872,22 @@ impl World {
                                         let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 5];
                                         let mut ntop = 0usize;
                                         s.nums(&e, |k, n| {
-                                            let d = search::metres(lon, lat, n.x as f64 / UNIT, n.y as f64 / UNIT);
-                                            if d <= max_d && (ntop < keep || d < top[ntop - 1].0) {
+                                            let d_sq = dist_sq(n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                            if d_sq <= max_d_sq && (ntop < keep || d_sq < top[ntop - 1].0) {
                                                 let mut pos = ntop.min(keep - 1);
                                                 if ntop < keep {
                                                     ntop += 1;
                                                 }
-                                                while pos > 0 && d < top[pos - 1].0 {
+                                                while pos > 0 && d_sq < top[pos - 1].0 {
                                                     top[pos] = top[pos - 1];
                                                     pos -= 1;
                                                 }
-                                                top[pos] = (d, k, n.x, n.y);
+                                                top[pos] = (d_sq, k, n.x, n.y);
                                             }
                                             true
                                         });
-                                        for &(d, k, x, y) in &top[..ntop] {
+                                        for &(d_sq, k, x, y) in &top[..ntop] {
+                                            let d = d_sq.sqrt();
                                             found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x, y }));
                                         }
                                     }

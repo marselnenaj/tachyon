@@ -1820,3 +1820,44 @@ fn dedup_keeps_nearby_street_and_locality_with_same_name() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adm_words_compaction_preserves_search_and_determinism() {
+    // Build a shard with many distinct adm tuples sharing a state name ("Testland") whose AdmMem bytes
+    // stay under/over pruning, verifying deterministic byte-reproducible output and intact city/state search.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-adm-compact", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let build_one = |out: &std::path::Path| {
+        let mut b = Builder::new("de", text::country_langs("de"));
+        for i in 0..40u32 {
+            let city = format!("Stadt{i:02}");
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::Street,
+                key: "highway".into(),
+                value: "residential".into(),
+                names: vec![format!("Musterstraße {i}")],
+                city,
+                state: "Testland".into(),
+                cc: "de".into(),
+                lon: 10.0 + i as f64 * 0.01,
+                lat: 50.0 + i as f64 * 0.01,
+                importance: 0.2,
+                osm_type: b'W',
+                osm_id: 50_000 + i as u64,
+                ..Default::default()
+            });
+        }
+        b.finish(out, "test").unwrap();
+    };
+    let p1 = dir.join("de1.idx");
+    let p2 = dir.join("de2.idx");
+    build_one(&p1);
+    build_one(&p2);
+    assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap(), "compacted AdmWords build must be byte-identical");
+
+    let s = tachyon::format::Shard::open(&p1).unwrap();
+    let hits = tachyon::search::search(&s, 0, &Query { q: "Musterstraße 12 Testland".into(), limit: 5, typos: true, ..Default::default() });
+    assert!(!hits.is_empty(), "query combining street and state must match after AdmWords compaction");
+    let _ = std::fs::remove_dir_all(&dir);
+}

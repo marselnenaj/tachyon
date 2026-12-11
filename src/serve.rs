@@ -718,8 +718,13 @@ fn connection(sh: &Shared, stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(mut out) = stream.try_clone() else { return };
     let mut rd = BufReader::with_capacity(8192, stream);
-    let mut line = String::new();
+    let mut line = String::with_capacity(256);
+    let mut head = String::with_capacity(256);
+    let mut resp = Vec::with_capacity(4096);
     let mut blanks = 0usize;
+    let cors = !sh.cors_origin.is_empty();
+    let cors_hdr = if cors { format!("Access-Control-Allow-Origin: {}\r\n", sh.cors_origin) } else { String::new() };
+    let vary_origin = cors && sh.cors_origin != "*";
     loop {
         let _ = rd.get_ref().set_read_timeout(Some(IDLE_TIMEOUT));
         match read_line_limited(&mut rd, &mut line, MAX_HEAD) {
@@ -740,8 +745,7 @@ fn connection(sh: &Shared, stream: TcpStream) {
         blanks = 0;
         let header_deadline = Instant::now() + HEADER_TIMEOUT;
         let mut parts = line.split_whitespace();
-        let (method, target, version) =
-            (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+        let (method, target, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
             let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
@@ -751,7 +755,6 @@ fn connection(sh: &Shared, stream: TcpStream) {
         let mut close = version != "HTTP/1.1";
         let mut force_close = false;
         let mut accepts_gzip = false;
-        let mut head = String::new();
         loop {
             let Some(left) = header_deadline.checked_duration_since(Instant::now()) else { return };
             let _ = rd.get_ref().set_read_timeout(Some(left.max(Duration::from_millis(1))));
@@ -802,9 +805,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
             }
         }
         let close = close || force_close;
-        let cors = !sh.cors_origin.is_empty();
         let a = if method == "GET" || method == "HEAD" {
-            dispatch(sh, &target)
+            dispatch(sh, target)
         } else if method == "OPTIONS" && cors {
             Answer {
                 status: 204,
@@ -816,17 +818,15 @@ fn connection(sh: &Shared, stream: TcpStream) {
             answer(405, "text/plain", "GET only".into())
         };
         let t_write = Instant::now();
-        let cors_hdr = if cors { format!("Access-Control-Allow-Origin: {}\r\n", sh.cors_origin) } else { String::new() };
-        let vary_origin = cors && sh.cors_origin != "*";
+        resp.clear();
         let written = if accepts_gzip && method == "GET" && a.body.len() > 1024 {
             let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(a.body.len() / 2), flate2::Compression::fast());
             let gz = enc.write_all(a.body.as_bytes()).and_then(|()| enc.finish());
             match gz {
                 Ok(gz) => {
                     let vary = if vary_origin { "Origin, Accept-Encoding" } else { "Accept-Encoding" };
-                    let mut msg = Vec::with_capacity(256 + gz.len());
                     let _ = write!(
-                        msg,
+                        resp,
                         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nVary: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}Connection: {}\r\n\r\n",
                         a.status,
                         reason(a.status),
@@ -837,13 +837,14 @@ fn connection(sh: &Shared, stream: TcpStream) {
                         a.extra,
                         if close { "close" } else { "keep-alive" },
                     );
-                    msg.extend_from_slice(&gz);
-                    out.write_all(&msg)
+                    resp.extend_from_slice(&gz);
+                    out.write_all(&resp)
                 }
                 Err(_) => {
                     let vary = if vary_origin { "Vary: Origin\r\n" } else { "" };
-                    let msg = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n{}",
+                    let _ = write!(
+                        resp,
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
                         a.status,
                         reason(a.status),
                         a.ctype,
@@ -852,16 +853,17 @@ fn connection(sh: &Shared, stream: TcpStream) {
                         cors_hdr,
                         a.extra,
                         if close { "close" } else { "keep-alive" },
-                        a.body
                     );
-                    out.write_all(msg.as_bytes())
+                    resp.extend_from_slice(a.body.as_bytes());
+                    out.write_all(&resp)
                 }
             }
         } else {
-            let body = if method == "HEAD" || a.status == 204 { "" } else { a.body.as_str() };
+            let body = if method == "HEAD" || a.status == 204 { b"".as_slice() } else { a.body.as_bytes() };
             let vary = if vary_origin { "Vary: Origin\r\n" } else { "" };
-            let msg = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n{}",
+            let _ = write!(
+                resp,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
                 a.status,
                 reason(a.status),
                 a.ctype,
@@ -870,9 +872,9 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 cors_hdr,
                 a.extra,
                 if close { "close" } else { "keep-alive" },
-                body
             );
-            out.write_all(msg.as_bytes())
+            resp.extend_from_slice(body);
+            out.write_all(&resp)
         };
         if target.starts_with("/api") || target.starts_with("/reverse") || target.starts_with("/structured") {
             let i = Stage::Write as usize;
@@ -881,6 +883,16 @@ fn connection(sh: &Shared, stream: TcpStream) {
         }
         if written.is_err() || close {
             return;
+        }
+        // Release oversized per-connection buffers after large responses (e.g. /metrics or limit=500)
+        if resp.capacity() > 65_536 {
+            resp = Vec::with_capacity(4096);
+        }
+        if head.capacity() > 4096 {
+            head = String::with_capacity(256);
+        }
+        if line.capacity() > 4096 {
+            line = String::with_capacity(256);
         }
     }
 }
