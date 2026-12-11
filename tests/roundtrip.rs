@@ -1562,6 +1562,110 @@ fn landmarks_translated_names_and_exact_names_beat_replicas_and_category_hits() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// World-shard answers carry the country copy's street and house number.
+#[test]
+fn world_shard_answers_carry_the_country_copys_address() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-world-address", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let keleti = tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "railway".into(),
+        value: "station".into(),
+        names: vec!["Keleti pályaudvar".into()],
+        street: "Kerepesi út".into(),
+        housenumber: "2-4".into(),
+        postcode: "1087".into(),
+        city: "Budapest".into(),
+        district: "VIII. kerület".into(),
+        cc: "hu".into(),
+        lon: 19.0838,
+        lat: 47.5003,
+        importance: 0.5,
+        osm_type: b'R',
+        osm_id: 9906133,
+        atype: "house".into(),
+        ..Default::default()
+    };
+    let budapest = tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Budapest".into()],
+        cc: "hu".into(),
+        lon: 19.0402,
+        lat: 47.4979,
+        importance: 0.8,
+        osm_type: b'R',
+        osm_id: 37244,
+        atype: "city".into(),
+        ..Default::default()
+    };
+    let wien = tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Wien".into()],
+        cc: "at".into(),
+        lon: 16.3725,
+        lat: 48.2083,
+        importance: 0.8,
+        osm_type: b'R',
+        osm_id: 109166,
+        atype: "city".into(),
+        ..Default::default()
+    };
+    // as `build --world` does
+    let stripped = |p: &tachyon::build::Place| {
+        let mut q = p.clone();
+        q.street.clear();
+        q.housenumber.clear();
+        q
+    };
+    {
+        let mut b = Builder::new("world", 0);
+        for p in [&keleti, &budapest, &wien] {
+            b.add(&stripped(p));
+        }
+        b.finish(&dir.join("world.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("hu", text::country_langs("hu"));
+        b.add(&keleti);
+        b.add(&budapest);
+        b.finish(&dir.join("hu.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("at", text::country_langs("at"));
+        b.add(&wien);
+        b.finish(&dir.join("at.idx"), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    let first = |q: Query| -> serde_json::Value {
+        let hits = w.search(&q);
+        let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        j["features"][0]["properties"].clone()
+    };
+    // no position: found in the country's hits
+    let p = first(Query { q: "Keleti pályaudvar".into(), limit: 1, typos: true, ..Default::default() });
+    assert_eq!(p["osm_id"], 9906133);
+    assert_eq!(p["street"], "Kerepesi út", "{p}");
+    assert_eq!(p["housenumber"], "2-4", "{p}");
+    assert_eq!(p["postcode"], "1087");
+    // from Vienna: hu not asked, found by grid cell
+    let p =
+        first(Query { q: "Keleti pályaudvar".into(), limit: 1, typos: true, lon: Some(16.37), lat: Some(48.21), ..Default::default() });
+    assert_eq!(p["osm_id"], 9906133);
+    assert_eq!(p["street"], "Kerepesi út", "{p}");
+    assert_eq!(p["housenumber"], "2-4", "{p}");
+    // towns too
+    let p = first(Query { q: "Budapest".into(), limit: 1, typos: true, ..Default::default() });
+    assert_eq!(p["osm_id"], 37244);
+    assert_eq!(p["countrycode"], "HU");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn describe(ev: dump::Event) -> String {
     match ev {
         dump::Event::Header(d) => format!("header {d}"),

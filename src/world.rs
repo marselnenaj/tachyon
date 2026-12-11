@@ -689,6 +689,53 @@ impl World {
         (self.merge(p, hits), shards.to_vec())
     }
 
+    /// A world-shard hit swapped for its country's copy (which has street and house number), keeping its score:
+    /// from the later hits, else from the country shard's grid cell at the same point.
+    fn country_copy(&self, hits: &[Hit], i: usize) -> Hit {
+        let h = hits[i];
+        if Some(h.shard as usize) != self.world || h.num != NONE {
+            return h;
+        }
+        let g = &self.shards[h.shard as usize];
+        let e = g.ent(h.ent);
+        if e.osm_id == 0 || e.adm == NONE {
+            return h;
+        }
+        let same = |s: &Shard, ent: u32| {
+            let c = s.ent(ent);
+            c.osm_id == e.osm_id && c.osm_type == e.osm_type
+        };
+        let near = |c: &Hit| (c.x - h.x).abs() <= CELL && (c.y - h.y).abs() <= CELL;
+        if let Some(c) = hits[i + 1..]
+            .iter()
+            .find(|c| Some(c.shard as usize) != self.world && c.num == NONE && near(c) && same(&self.shards[c.shard as usize], c.ent))
+        {
+            return Hit { score: h.score, ..*c };
+        }
+        let Some(cc) = g.str(g.adm(e.adm).cc) else { return h };
+        let (lon, lat) = (e.x as f64 / UNIT, e.y as f64 / UNIT);
+        let (cx, cy) = (e.x.div_euclid(CELL), e.y.div_euclid(CELL));
+        for (k, s) in self.shards.iter().enumerate() {
+            if Some(k) == self.world || s.meta.cc != cc || !s.covers(lon, lat) {
+                continue;
+            }
+            let mut found = None;
+            let mut cur = (usize::MAX, 0usize, 0usize);
+            s.cell(cx, cy, |id| {
+                if found.is_none() {
+                    let c = s.ent_cursor(id, &mut cur);
+                    if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
+                        found = Some((id, c.x, c.y));
+                    }
+                }
+            });
+            if let Some((ent, x, y)) = found {
+                return Hit { shard: k as u16, ent, num: NONE, score: h.score, x, y };
+            }
+        }
+        h
+    }
+
     /// The answers of several shards in one list, best first, each place once.
     fn merge(&self, p: &Query, mut hits: Vec<Hit>) -> Vec<Hit> {
         let t = std::time::Instant::now();
@@ -719,7 +766,8 @@ impl World {
         // Same address from two sources, or from two pieces of one street, once.
         let mut seen_num: Vec<SeenNum> = Vec::new();
         let (mut a, mut b) = (String::new(), String::new());
-        for h in hits {
+        for i in 0..hits.len() {
+            let h = self.country_copy(&hits, i);
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
             if h.num != NONE {
