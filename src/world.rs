@@ -692,7 +692,10 @@ impl World {
     /// The answers of several shards in one list, best first, each place once.
     fn merge(&self, p: &Query, mut hits: Vec<Hit>) -> Vec<Hit> {
         let t = std::time::Instant::now();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Prefer country-shard copies over `world.idx` on equal scores: `world.idx` strips street and
+        // house-number fields to stay compact, whereas the country shard carries the full address (#39).
+        let is_world = |h: &Hit| self.world == Some(h.shard as usize);
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| is_world(a).cmp(&is_world(b))));
         struct SeenHit {
             osm_type: u8,
             osm_id: u64,
@@ -702,6 +705,7 @@ impl World {
             y: i32,
             town: u32,
             kind: u8,
+            out_idx: usize,
         }
         struct SeenNum {
             shard: u16,
@@ -712,6 +716,7 @@ impl World {
         }
         // an entry of the world shard is also in its country's shard: once
         let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
+        let mut world_in_out = 0usize;
         // Names are compared by string ID within a shard (each string is stored once) and as text only between
         // shards, and only when the points are near and share the same feature kind (so a street never suppresses
         // a nearby same-named locality).
@@ -720,6 +725,14 @@ impl World {
         let mut seen_num: Vec<SeenNum> = Vec::new();
         let (mut a, mut b) = (String::new(), String::new());
         for h in hits {
+            if out.len() >= p.limit {
+                if world_in_out == 0 {
+                    break;
+                }
+                if h.num != NONE || is_world(&h) {
+                    continue;
+                }
+            }
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
             if h.num != NONE {
@@ -755,10 +768,37 @@ impl World {
                 }
                 self.shards[k.shard as usize].strs().get(k.name, a) == s.strs().get(e.name, b)
             };
-            if seen.iter().any(|k| same(k, &mut a, &mut b)) {
+            if let Some(pos) = seen.iter().position(|k| same(k, &mut a, &mut b)) {
+                let oi = seen[pos].out_idx;
+                let exact_osm = e.osm_id != 0 && seen[pos].osm_type == e.osm_type && seen[pos].osm_id == e.osm_id;
+                // Upgrade a `world.idx` hit in place when its country-shard copy arrives with a slightly lower
+                // score (e.g. language rules differing between `world.idx` and the country shard), preserving the
+                // winning rank score while restoring full street / housenumber properties (#39).
+                if is_world(&out[oi]) && !is_world(&h) && h.num == NONE && (exact_osm || out[oi].score - h.score <= 0.25) {
+                    out[oi] = Hit { score: out[oi].score, ..h };
+                    seen[pos] = SeenHit {
+                        osm_type: e.osm_type,
+                        osm_id: e.osm_id,
+                        shard: h.shard,
+                        name: e.name,
+                        x: h.x,
+                        y: h.y,
+                        town,
+                        kind: e.kind,
+                        out_idx: oi,
+                    };
+                    world_in_out -= 1;
+                }
                 continue;
             }
+            if out.len() >= p.limit {
+                continue;
+            }
+            let out_idx = out.len();
             if h.num == NONE {
+                if is_world(&h) {
+                    world_in_out += 1;
+                }
                 seen.push(SeenHit {
                     osm_type: e.osm_type,
                     osm_id: e.osm_id,
@@ -768,10 +808,11 @@ impl World {
                     y: h.y,
                     town,
                     kind: e.kind,
+                    out_idx,
                 });
             }
             out.push(h);
-            if out.len() >= p.limit {
+            if out.len() >= p.limit && world_in_out == 0 {
                 break;
             }
         }

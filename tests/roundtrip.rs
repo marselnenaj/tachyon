@@ -2686,3 +2686,130 @@ fn exact_street_beats_nearby_one_edit_typo_neighbour() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn world_shard_landmark_prefers_country_shard_address() {
+    // Issue #39: `world.idx` strips street and housenumber from landmarks to stay compact, while the
+    // country shard carries the full address. When both shards return the same landmark, `World::merge`
+    // must pick (or upgrade to) the country shard's copy even at `limit=1`.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-world-landmark-addr", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut bw = Builder::new("world", 0);
+    // world.idx copy: street and housenumber stripped (matches `main.rs` `--world`)
+    bw.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "historic".into(),
+        value: "building".into(),
+        names: vec!["Keleti pályaudvar".into()],
+        postcode: "1087".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.08394,
+        lat: 47.50048,
+        importance: 0.60,
+        osm_type: b'R',
+        osm_id: 9906133,
+        ..Default::default()
+    });
+    // Slightly higher importance in world.idx to also exercise in-place upgrade when world.idx sorts ahead
+    bw.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "man_made".into(),
+        value: "tower".into(),
+        names: vec!["Tour Eiffel".into()],
+        postcode: "75007".into(),
+        city: "Paris".into(),
+        cc: "fr".into(),
+        lon: 2.2945,
+        lat: 48.85826,
+        importance: 0.72,
+        osm_type: b'W',
+        osm_id: 5013364,
+        ..Default::default()
+    });
+    // Landmark whose country shard is not installed must still come from world.idx
+    bw.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "tourism".into(),
+        value: "attraction".into(),
+        names: vec!["Colosseo".into()],
+        postcode: "00184".into(),
+        city: "Roma".into(),
+        cc: "it".into(),
+        lon: 12.4922,
+        lat: 41.8902,
+        importance: 0.70,
+        osm_type: b'W',
+        osm_id: 5013365,
+        ..Default::default()
+    });
+    bw.finish(&dir.join("world.idx"), "test").unwrap();
+
+    let mut bhu = Builder::new("hu", 0);
+    bhu.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "historic".into(),
+        value: "building".into(),
+        names: vec!["Keleti pályaudvar".into()],
+        street: "Kerepesi út".into(),
+        housenumber: "2-4".into(),
+        postcode: "1087".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.08394,
+        lat: 47.50048,
+        importance: 0.60,
+        osm_type: b'R',
+        osm_id: 9906133,
+        ..Default::default()
+    });
+    bhu.finish(&dir.join("hu.idx"), "test").unwrap();
+
+    let mut bfr = Builder::new("fr", text::FR);
+    bfr.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "man_made".into(),
+        value: "tower".into(),
+        names: vec!["Tour Eiffel".into()],
+        street: "Avenue Anatole France".into(),
+        housenumber: "5".into(),
+        postcode: "75007".into(),
+        city: "Paris".into(),
+        cc: "fr".into(),
+        lon: 2.2945,
+        lat: 48.85826,
+        importance: 0.70,
+        osm_type: b'W',
+        osm_id: 5013364,
+        ..Default::default()
+    });
+    bfr.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+
+    // Exact-score tie at limit=1: country shard copy with street and housenumber must win
+    let hits = w.search(&Query { q: "Keleti pályaudvar".into(), limit: 1, typos: true, ..Default::default() });
+    assert_eq!(hits.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    let props = &json["features"][0]["properties"];
+    assert_eq!(props["street"], "Kerepesi út");
+    assert_eq!(props["housenumber"], "2-4");
+
+    // world.idx slightly outscoring country shard at limit=1: must upgrade in place to country shard copy
+    let hits = w.search(&Query { q: "Tour Eiffel".into(), limit: 1, typos: true, ..Default::default() });
+    assert_eq!(hits.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    let props = &json["features"][0]["properties"];
+    assert_eq!(props["street"], "Avenue Anatole France");
+    assert_eq!(props["housenumber"], "5");
+
+    // Missing country shard (`it.idx` absent): world.idx landmark still returned
+    let hits = w.search(&Query { q: "Colosseo".into(), limit: 1, typos: true, ..Default::default() });
+    assert_eq!(hits.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    assert_eq!(json["features"][0]["properties"]["name"], "Colosseo");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
