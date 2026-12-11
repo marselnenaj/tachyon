@@ -1562,6 +1562,74 @@ fn landmarks_translated_names_and_exact_names_beat_replicas_and_category_hits() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A world hit whose country shard was not asked still gets the country copy's street and house number.
+#[test]
+fn world_shard_hit_takes_country_copy_from_unasked_shard() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-world-unasked", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let keleti = tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "railway".into(),
+        value: "station".into(),
+        names: vec!["Keleti pályaudvar".into()],
+        street: "Kerepesi út".into(),
+        housenumber: "2-4".into(),
+        postcode: "1087".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.0838,
+        lat: 47.5003,
+        importance: 0.5,
+        osm_type: b'R',
+        osm_id: 9906133,
+        atype: "house".into(),
+        ..Default::default()
+    };
+    let wien = tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Wien".into()],
+        cc: "at".into(),
+        lon: 16.3725,
+        lat: 48.2083,
+        importance: 0.8,
+        osm_type: b'R',
+        osm_id: 109166,
+        atype: "city".into(),
+        ..Default::default()
+    };
+    {
+        // as `build --world` does
+        let mut b = Builder::new("world", 0);
+        for p in [&keleti, &wien] {
+            let mut q = p.clone();
+            q.street.clear();
+            q.housenumber.clear();
+            b.add(&q);
+        }
+        b.finish(&dir.join("world.idx"), "test").unwrap();
+    }
+    for (cc, p) in [("hu", &keleti), ("at", &wien)] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        b.add(p);
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    // one word from a zoomed-in Vienna: only world and at are asked
+    let q = Query { q: "Keleti".into(), limit: 1, typos: true, lon: Some(16.37), lat: Some(48.21), zoom: Some(14.0), ..Default::default() };
+    let (hits, asked) = w.search_traced(&q);
+    assert!(asked.iter().all(|&i| w.shards[i].meta.cc != "hu"), "hu must not be asked");
+    let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+    let p = &j["features"][0]["properties"];
+    assert_eq!(p["osm_id"], 9906133);
+    assert_eq!(p["street"], "Kerepesi út", "{p}");
+    assert_eq!(p["housenumber"], "2-4", "{p}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn describe(ev: dump::Event) -> String {
     match ev {
         dump::Event::Header(d) => format!("header {d}"),

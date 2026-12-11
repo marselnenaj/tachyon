@@ -816,8 +816,44 @@ impl World {
                 break;
             }
         }
+        // world hits whose country shard was not asked
+        if world_in_out > 0 {
+            for h in out.iter_mut().filter(|h| is_world(h)) {
+                *h = self.country_copy(*h);
+            }
+        }
         stage::add(Stage::Merge, t);
         out
+    }
+
+    /// The same OSM object from its country shard's grid cell at a world hit's point, keeping the hit's score.
+    fn country_copy(&self, h: Hit) -> Hit {
+        let g = &self.shards[h.shard as usize];
+        let e = g.ent(h.ent);
+        if h.num != NONE || e.osm_id == 0 || e.adm == NONE {
+            return h;
+        }
+        let Some(cc) = g.str(g.adm(e.adm).cc) else { return h };
+        let (lon, lat) = (e.x as f64 / UNIT, e.y as f64 / UNIT);
+        for (k, s) in self.shards.iter().enumerate() {
+            if Some(k) == self.world || s.meta.cc != cc || !s.covers(lon, lat) {
+                continue;
+            }
+            let mut found = None;
+            let mut cur = (usize::MAX, 0usize, 0usize);
+            s.cell(e.x.div_euclid(CELL), e.y.div_euclid(CELL), |id| {
+                if found.is_none() {
+                    let c = s.ent_cursor(id, &mut cur);
+                    if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
+                        found = Some((id, c.x, c.y));
+                    }
+                }
+            });
+            if let Some((ent, x, y)) = found {
+                return Hit { shard: k as u16, ent, num: NONE, score: h.score, x, y };
+            }
+        }
+        h
     }
 
     /// What is at a point: the nearest house numbers, streets, places and objects, nearest first.
