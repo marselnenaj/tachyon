@@ -710,6 +710,55 @@ fn read_line_limited<R: BufRead>(rd: &mut R, out: &mut String, max: usize) -> st
     Ok(Some(n))
 }
 
+struct RespOpts<'a> {
+    method: &'a str,
+    accepts_gzip: bool,
+    vary_origin: bool,
+    cors_hdr: &'a str,
+    close: bool,
+}
+
+fn write_http_response(resp: &mut Vec<u8>, out: &mut impl Write, a: &Answer, o: RespOpts<'_>) -> std::io::Result<()> {
+    resp.clear();
+    let conn = if o.close { "close" } else { "keep-alive" };
+    if o.accepts_gzip && o.method == "GET" && a.body.len() > 1024 {
+        let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(a.body.len() / 2), flate2::Compression::fast());
+        if let Ok(gz) = enc.write_all(a.body.as_bytes()).and_then(|()| enc.finish()) {
+            let vary = if o.vary_origin { "Origin, Accept-Encoding" } else { "Accept-Encoding" };
+            let _ = write!(
+                resp,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nVary: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}Connection: {}\r\n\r\n",
+                a.status,
+                reason(a.status),
+                a.ctype,
+                vary,
+                gz.len(),
+                o.cors_hdr,
+                a.extra,
+                conn,
+            );
+            resp.extend_from_slice(&gz);
+            return out.write_all(resp);
+        }
+    }
+    let body = if o.method == "HEAD" || a.status == 204 { b"".as_slice() } else { a.body.as_bytes() };
+    let vary = if o.vary_origin { "Vary: Origin\r\n" } else { "" };
+    let _ = write!(
+        resp,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
+        a.status,
+        reason(a.status),
+        a.ctype,
+        a.body.len(),
+        vary,
+        o.cors_hdr,
+        a.extra,
+        conn,
+    );
+    resp.extend_from_slice(body);
+    out.write_all(resp)
+}
+
 fn connection(sh: &Shared, stream: TcpStream) {
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -818,64 +867,12 @@ fn connection(sh: &Shared, stream: TcpStream) {
             answer(405, "text/plain", "GET only".into())
         };
         let t_write = Instant::now();
-        resp.clear();
-        let written = if accepts_gzip && method == "GET" && a.body.len() > 1024 {
-            let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(a.body.len() / 2), flate2::Compression::fast());
-            let gz = enc.write_all(a.body.as_bytes()).and_then(|()| enc.finish());
-            match gz {
-                Ok(gz) => {
-                    let vary = if vary_origin { "Origin, Accept-Encoding" } else { "Accept-Encoding" };
-                    let _ = write!(
-                        resp,
-                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nVary: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}Connection: {}\r\n\r\n",
-                        a.status,
-                        reason(a.status),
-                        a.ctype,
-                        vary,
-                        gz.len(),
-                        cors_hdr,
-                        a.extra,
-                        if close { "close" } else { "keep-alive" },
-                    );
-                    resp.extend_from_slice(&gz);
-                    out.write_all(&resp)
-                }
-                Err(_) => {
-                    let vary = if vary_origin { "Vary: Origin\r\n" } else { "" };
-                    let _ = write!(
-                        resp,
-                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
-                        a.status,
-                        reason(a.status),
-                        a.ctype,
-                        a.body.len(),
-                        vary,
-                        cors_hdr,
-                        a.extra,
-                        if close { "close" } else { "keep-alive" },
-                    );
-                    resp.extend_from_slice(a.body.as_bytes());
-                    out.write_all(&resp)
-                }
-            }
-        } else {
-            let body = if method == "HEAD" || a.status == 204 { b"".as_slice() } else { a.body.as_bytes() };
-            let vary = if vary_origin { "Vary: Origin\r\n" } else { "" };
-            let _ = write!(
-                resp,
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
-                a.status,
-                reason(a.status),
-                a.ctype,
-                a.body.len(),
-                vary,
-                cors_hdr,
-                a.extra,
-                if close { "close" } else { "keep-alive" },
-            );
-            resp.extend_from_slice(body);
-            out.write_all(&resp)
-        };
+        let written = write_http_response(
+            &mut resp,
+            &mut out,
+            &a,
+            RespOpts { method, accepts_gzip, vary_origin, cors_hdr: &cors_hdr, close },
+        );
         if target.starts_with("/api") || target.starts_with("/reverse") || target.starts_with("/structured") {
             let i = Stage::Write as usize;
             sh.stats.stage_ns[i].fetch_add(t_write.elapsed().as_nanos() as u64, Relaxed);

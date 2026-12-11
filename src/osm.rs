@@ -476,8 +476,8 @@ impl Area {
         let slab_of = |y: i32| ((y - b[1]) / self.slab).clamp(0, slabs - 1) as usize;
         let mut buckets: Vec<Vec<[i32; 4]>> = vec![Vec::new(); slabs as usize];
         for s in &self.segs {
-            for k in slab_of(s[1].min(s[3]))..=slab_of(s[1].max(s[3])) {
-                buckets[k].push(*s);
+            for bucket in &mut buckets[slab_of(s[1].min(s[3]))..=slab_of(s[1].max(s[3]))] {
+                bucket.push(*s);
             }
         }
         self.segs.clear();
@@ -644,17 +644,16 @@ fn importance(key: &str, value: &str, tags: &[(&str, &str)]) -> f32 {
     (base + known + capital + (0.03 * (people + 1.0).log10()).min(0.2)).min(0.95)
 }
 
-fn to_place(
-    cc: &str,
-    tags: &[(&str, &str)],
+struct OsmGeom {
     osm_type: u8,
     id: u64,
     x: i32,
     y: i32,
     bbox: Option<[i32; 4]>,
-    areas: &Areas,
-    langs: &[String],
-) -> Option<Place> {
+}
+
+fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &[String]) -> Option<Place> {
+    let OsmGeom { osm_type, id, x, y, bbox } = g;
     let name = tag(tags, "name");
     let hn = tag(tags, "addr:housenumber");
     let (mut key, mut value) = ("", "");
@@ -970,7 +969,8 @@ pub fn read(
                     let mut out = Vec::new();
                     b.nodes(|id, x, y, tags| {
                         if interesting(tags) {
-                            out.extend(to_place(cc, tags, b'N', id, x, y, None, areas, langs));
+                            let g = OsmGeom { osm_type: b'N', id, x, y, bbox: None };
+                            out.extend(to_place(cc, tags, g, areas, langs));
                         }
                     });
                     send(i, out);
@@ -1006,7 +1006,8 @@ pub fn read(
                         } else {
                             pts[pts.len() / 2]
                         };
-                        if let Some(mut pl) = to_place(cc, tags, b'W', id, x, y, Some(bb), areas, langs) {
+                        let g = OsmGeom { osm_type: b'W', id, x, y, bbox: Some(bb) };
+                        if let Some(mut pl) = to_place(cc, tags, g, areas, langs) {
                             if pl.kind == Kind::Street && pts.len() >= 2 {
                                 let mut line: Vec<(i32, i32)> = pts
                                     .iter()

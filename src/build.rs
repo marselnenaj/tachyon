@@ -1143,8 +1143,9 @@ impl Builder {
         std::thread::scope(|sc| {
             for part in drafts.chunks_mut(n.div_ceil(par).max(1024)) {
                 sc.spawn(move || {
+                    type KeyedNum = (u32, String, (u32, i32, i32, u64));
                     for d in part.iter_mut().filter(|d| !d.nums.is_empty()) {
-                        let mut keyed: Vec<(u32, String, (u32, i32, i32, u64))> =
+                        let mut keyed: Vec<KeyedNum> =
                             d.nums.drain(..).map(|n| (leading(strs.get(n.0)), norm_num(strs.get(n.0)), n)).collect();
                         keyed.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
                         keyed.dedup_by(|a, b| {
@@ -1832,7 +1833,7 @@ impl Builder {
                 let mut w = Sections::default();
                 // compact per-shard word Bloom filter (~1.25 bytes/word) for World::guess() routing without faulting in
                 // irrelevant shards' dictionaries under tight RAM caps
-                let bloom_bytes = if n_words == 0 { 0 } else { (((n_words * 10 + 63) / 64) * 8).max(8) };
+                let bloom_bytes = if n_words == 0 { 0 } else { ((n_words * 10).div_ceil(64) * 8).max(8) };
                 let mut bloom = vec![0u8; bloom_bytes];
                 if bloom_bytes > 0 {
                     let bits = (bloom_bytes as u64) * 8;
@@ -2205,7 +2206,8 @@ fn pick_lines(d: &mut Draft) {
     for (i, line) in d.lines.iter().enumerate() {
         by_bucket.entry(bucket_of(line)).or_default().push_back(i);
     }
-    let mut buckets: Vec<((i32, i32, i32, i32), std::collections::VecDeque<usize>)> = by_bucket.into_iter().collect();
+    type LineBucket = ((i32, i32, i32, i32), std::collections::VecDeque<usize>);
+    let mut buckets: Vec<LineBucket> = by_bucket.into_iter().collect();
     let mut picked: Vec<Vec<(i32, i32)>> = Vec::with_capacity(64);
     'rounds: loop {
         let mut any = false;

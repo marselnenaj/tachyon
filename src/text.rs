@@ -55,6 +55,23 @@ const HALFWIDTH_KANA: [char; 56] = [
 
 /// Lower case, accents off, anything but letters and digits a space, single spaces.
 pub fn fold(t: &str) -> String {
+    if t.is_ascii() {
+        let mut out = String::with_capacity(t.len());
+        let mut prev_space = true;
+        for b in t.bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
+                prev_space = false;
+            } else if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        return out;
+    }
     let mut out = String::with_capacity(t.len());
     let put = |c: char, out: &mut String| match c {
         'ß' => out.push_str("ss"),
@@ -105,7 +122,7 @@ pub fn fold(t: &str) -> String {
             }
             continue;
         }
-        let c = c.to_lowercase().next().unwrap_or(c);
+        let c = if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c };
         if c.is_ascii() {
             put(c, &mut out);
         } else if (c as u32) < 0x900 {
@@ -295,6 +312,8 @@ pub struct Parsed {
     pub text: String,
     /// house numbers as normalised for the index (`norm_num`), and how many digits lead
     pub nums: Vec<(String, usize)>,
+    /// byte offset in `text` where the first `,` segment ended, when the query contained a comma
+    pub comma_at: Option<usize>,
 }
 
 const KANJI_DIGITS: &str = "〇一二三四五六七八九";
@@ -314,6 +333,9 @@ fn kanji_number(t: &[char]) -> Option<u32> {
 /// Numbers as people type them anywhere: full-width digits and letters as plain ones, the dashes between digits
 /// as `-`; Japanese block numbers in their written forms (`三丁目` as `3丁目`, `604番3号` and `604番地3` as `604-3`).
 pub fn normalize_numbers(q: &str) -> String {
+    if q.is_ascii() {
+        return q.to_string();
+    }
     let mut chars: Vec<char> = q
         .chars()
         .map(|c| match c as u32 {
@@ -448,9 +470,17 @@ pub fn parse(q: &str) -> Parsed {
 
 /// Like `parse`, with country-specific postcode merging enabled when `nl_postcodes` is true (`3521 CB` -> `3521cb`).
 pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
-    let q = normalize_numbers(q);
+    let owned;
+    let q = if q.is_ascii() {
+        q
+    } else {
+        owned = normalize_numbers(q);
+        &owned
+    };
     let mut out = Parsed::default();
-    for seg in q.split([',', ';']) {
+    for raw_seg in q.split_inclusive([',', ';']) {
+        let ends_comma = raw_seg.ends_with(',');
+        let seg = raw_seg.trim_end_matches([',', ';']);
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         let mut attach_letter = false;
         let mut seg_has_text = false;
@@ -528,24 +558,35 @@ pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
                 continue;
             }
             // a number at the end of a run of characters without spaces: digits, then dashes and digits
-            let cs: Vec<(usize, char)> = t.char_indices().collect();
-            let mut k = cs.len();
-            while k > 0 && (cs[k - 1].1.is_ascii_digit() || (cs[k - 1].1 == '-' && k < cs.len() && cs[k].1.is_ascii_digit())) {
-                k -= 1;
-            }
-            if k > 0 && k < cs.len() && cs[k].1.is_ascii_digit() && is_ngram_script(cs[k - 1].1) {
-                let num = &t[cs[k].0..];
-                let lead = num.bytes().take_while(u8::is_ascii_digit).count();
-                out.nums.push((crate::build::norm_num(num), lead));
-                out.text.push_str(&t[..cs[k].0]);
-                out.text.push(' ');
-                seg_has_text = true;
-                continue;
+            if !t.is_ascii() && t.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+                let cs: Vec<(usize, char)> = t.char_indices().collect();
+                let mut k = cs.len();
+                while k > 0 && (cs[k - 1].1.is_ascii_digit() || (cs[k - 1].1 == '-' && k < cs.len() && cs[k].1.is_ascii_digit())) {
+                    k -= 1;
+                }
+                if k > 0 && k < cs.len() && cs[k].1.is_ascii_digit() && is_ngram_script(cs[k - 1].1) {
+                    let num = &t[cs[k].0..];
+                    let lead = num.bytes().take_while(u8::is_ascii_digit).count();
+                    out.nums.push((crate::build::norm_num(num), lead));
+                    out.text.push_str(&t[..cs[k].0]);
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    continue;
+                }
             }
             out.text.push_str(raw);
             out.text.push(' ');
             seg_has_text = true;
         }
+        if ends_comma && out.comma_at.is_none() {
+            out.comma_at = Some(out.text.len());
+        }
+    }
+    if out.text.ends_with(' ') {
+        out.text.pop();
+    }
+    if let Some(at) = out.comma_at.as_mut() {
+        *at = (*at).min(out.text.len());
     }
     out
 }
@@ -1023,6 +1064,17 @@ mod tests {
         assert_eq!(p.nums, vec![("12e".to_string(), 2)]);
         let p = parse("12 e, Wien");
         assert_eq!(p.nums, vec![("12e".to_string(), 2)]);
+        assert_eq!(p.comma_at, Some(0));
+        // comma_at records the exact byte split after the first comma
+        let p = parse("Am Graben 5, Wesel am Rhein");
+        let at = p.comma_at.unwrap();
+        assert_eq!(words(&p.text[..at], DE), vec!["am", "graben"]);
+        assert_eq!(words(&p.text[at..], DE), vec!["wesel", "am", "rhein"]);
+        let p = parse("Berlin, 10115");
+        let at = p.comma_at.unwrap();
+        assert_eq!(words(&p.text[..at], DE), vec!["berlin"]);
+        assert!(words(&p.text[at..], DE).is_empty());
+        assert_eq!(parse("Stephansplatz Wien").comma_at, None);
     }
     #[test]
     fn folds() {
@@ -1036,6 +1088,10 @@ mod tests {
         assert_eq!(fold("الْقَاهِرَة"), "القاهره");
         assert_eq!(fold("서울특별시"), "서울특별시");
         assert_eq!(fold("दिल्ली"), "दिल्ली");
+        // ASCII fast path handles punctuation, leading/trailing spaces, digits and case identically
+        assert_eq!(fold("  --Stephans-Platz 12/A!!  "), "stephans platz 12 a");
+        assert_eq!(fold("   "), "");
+        assert_eq!(fold("ABC123"), "abc123");
     }
     #[test]
     fn german_rules() {

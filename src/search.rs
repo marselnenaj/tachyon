@@ -511,7 +511,7 @@ fn in_range(rest: &str, a: u32, n: u32) -> bool {
         return false;
     }
     match b[..end].parse::<u32>() {
-        Ok(b) => a <= n && n <= b && ((n - a) % 2 == 0 || n == b),
+        Ok(b) => a <= n && n <= b && ((n - a).is_multiple_of(2) || n == b),
         Err(_) => false,
     }
 }
@@ -572,47 +572,90 @@ pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (V
     out
 }
 
-thread_local! {
-    /// the words of the last query, in each set of languages it was read in: a query asks several shards
-    static WORDS: RefCell<(String, Vec<(u32, std::rc::Rc<Vec<String>>)>)> = RefCell::new((String::new(), Vec::new()));
+type WordsEntry = (u32, std::rc::Rc<Vec<String>>, Option<usize>);
+struct WordsSlot {
+    q: String,
+    comma_at: Option<usize>,
+    entries: Vec<WordsEntry>,
+}
+struct WordsCache {
+    slots: Vec<WordsSlot>,
+    next: usize,
+}
+struct ParsedCache {
+    q: String,
+    plain: Option<std::rc::Rc<text::Parsed>>,
+    nl: Option<std::rc::Rc<text::Parsed>>,
 }
 
 thread_local! {
-    static PARSED: RefCell<(String, Option<std::rc::Rc<text::Parsed>>, Option<std::rc::Rc<text::Parsed>>)> =
-        RefCell::new((String::new(), None, None));
+    /// Cached word splits for the active query: holds up to 4 inputs so `p.q` and `parsed.text`
+    /// do not evict each other across shards of a multi-shard query.
+    static WORDS: RefCell<WordsCache> = const { RefCell::new(WordsCache { slots: Vec::new(), next: 0 }) };
+    static PARSED: RefCell<ParsedCache> = const { RefCell::new(ParsedCache { q: String::new(), plain: None, nl: None }) };
 }
 
 /// `text::parse_for`, remembered for the last query of this thread.
 pub fn parse_of(q: &str, nl_postcodes: bool) -> std::rc::Rc<text::Parsed> {
     PARSED.with(|c| {
         let mut c = c.borrow_mut();
-        if c.0 != q || c.0.is_empty() {
-            c.0.clear();
-            c.0.push_str(q);
-            c.1 = None;
-            c.2 = None;
+        if c.q != q || c.q.is_empty() {
+            c.q.clear();
+            c.q.push_str(q);
+            c.plain = None;
+            c.nl = None;
         }
-        let slot = if nl_postcodes { &mut c.2 } else { &mut c.1 };
+        let slot = if nl_postcodes { &mut c.nl } else { &mut c.plain };
         slot.get_or_insert_with(|| std::rc::Rc::new(text::parse_for(q, nl_postcodes))).clone()
     })
 }
 
-/// `text::words`, remembered for the last query of this thread.
-pub fn words_of(q: &str, langs: u32) -> std::rc::Rc<Vec<String>> {
+fn words_cached(q: &str, comma_at: Option<usize>, langs: u32) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
+    const CAP: usize = 4;
     WORDS.with(|c| {
         let mut c = c.borrow_mut();
-        if c.0 != q {
-            c.0.clear();
-            c.0.push_str(q);
-            c.1.clear();
+        if let Some(slot) = c.slots.iter_mut().find(|s| s.q == q && s.comma_at == comma_at) {
+            if let Some((_, w, cw)) = slot.entries.iter().find(|x| x.0 == langs) {
+                return (w.clone(), *cw);
+            }
+            let (w, cw) = split_words_at(q, comma_at, langs);
+            let w = std::rc::Rc::new(w);
+            slot.entries.push((langs, w.clone(), cw));
+            return (w, cw);
         }
-        if let Some((_, w)) = c.1.iter().find(|x| x.0 == langs) {
-            return w.clone();
+        let (w, cw) = split_words_at(q, comma_at, langs);
+        let w = std::rc::Rc::new(w);
+        if c.slots.len() < CAP {
+            c.slots.push(WordsSlot { q: q.to_string(), comma_at, entries: vec![(langs, w.clone(), cw)] });
+        } else {
+            let idx = c.next % CAP;
+            c.next = (idx + 1) % CAP;
+            let slot = &mut c.slots[idx];
+            slot.q.clear();
+            slot.q.push_str(q);
+            slot.comma_at = comma_at;
+            slot.entries.clear();
+            slot.entries.push((langs, w.clone(), cw));
         }
-        let w = std::rc::Rc::new(text::words(q, langs));
-        c.1.push((langs, w.clone()));
-        w
+        (w, cw)
     })
+}
+
+fn split_words_at(q: &str, comma_at: Option<usize>, langs: u32) -> (Vec<String>, Option<usize>) {
+    match comma_at {
+        Some(at) => {
+            let mut w = text::words(&q[..at], langs);
+            let cw = w.len();
+            w.extend(text::words(&q[at..], langs));
+            (w, Some(cw))
+        }
+        None => (text::words(q, langs), None),
+    }
+}
+
+/// `text::words`, remembered for the current query of this thread.
+pub fn words_of(q: &str, langs: u32) -> std::rc::Rc<Vec<String>> {
+    words_cached(q, None, langs).0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -758,7 +801,7 @@ fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u32) 
 /// `Bad Wildbad im Schwarzwald`), and municipal spa/resort prefixes (`Kurort Oybin`, `Ostseebad Boltenhagen`)
 /// in multi-word queries so streets inside those towns are not rejected or outscored by city nodes / POIs that
 /// happen to repeat the abbreviation literally. Zero allocations when no trigger word is present.
-fn strip_de_place_qualifiers<'a>(words: &mut Vec<&'a str>, after_comma_mask: &mut u32) {
+fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) {
     let n = words.len();
     if n < 3 {
         return;
@@ -848,26 +891,19 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // word of the text like any other.
     let parsed = parse_of(&p.q, s.meta.cc == "nl");
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
-    let text = words_of(&parsed.text, s.meta.langs);
+    let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, s.meta.langs);
     let mut words: Vec<&str> = text.iter().take(MAX_WORDS).map(String::as_str).collect();
+    let mut after_comma_mask: u32 = 0;
     if words.is_empty() {
         // only numbers: a postcode, or a name that is a number; allow prefix autocomplete on the last token
         words = all.iter().take(MAX_WORDS).map(String::as_str).collect();
         nums.clear();
         last_text = true;
-    }
-    let mut after_comma_mask: u32 = if let Some((_, after)) = p.q.split_once(',') {
-        let after_words = text::words(after, s.meta.langs);
-        let mut mask = 0u32;
-        for (i, w) in words.iter().enumerate() {
-            if i < 32 && after_words.iter().any(|aw| aw == w) {
-                mask |= 1 << i;
-            }
+    } else if let Some(cw) = comma_word {
+        for i in cw..words.len().min(32) {
+            after_comma_mask |= 1 << i;
         }
-        mask
-    } else {
-        0
-    };
+    }
     if s.meta.langs & text::DE != 0 && words.len() >= 3 {
         strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
     }
@@ -1040,6 +1076,42 @@ fn without_words(
         }
     }
     Vec::new()
+}
+
+#[cold]
+#[inline(never)]
+fn score_class_words(
+    s: &Shard,
+    class_id: u32,
+    nt: usize,
+    last_chars: f32,
+    m: &Marks,
+    begins: &impl Fn(u32) -> f32,
+) -> (bool, u32, [f32; MAX_WORDS]) {
+    let mut cb = [0.0f32; MAX_WORDS];
+    let mut cm = 0u32;
+    let mut any = false;
+    s.class(class_id).words(|t| {
+        let pre = begins(t);
+        let row = m.get(t);
+        if row.is_none() && pre == 0.0 {
+            return;
+        }
+        for i in 0..nt {
+            let mut r = row.map_or(0.0, |r| r[i]);
+            if i == nt - 1 {
+                r = r.max(pre);
+            }
+            if r > 0.0 {
+                any = true;
+                cb[i] = cb[i].max(r * 0.8);
+                if (r >= 0.85 || (i == nt - 1 && pre > 0.0 && last_chars >= 4.0)) && i < 32 {
+                    cm |= 1 << i;
+                }
+            }
+        }
+    });
+    (any, cm, cb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1537,29 +1609,7 @@ fn run(
         let any_cls;
         if cid < cls_cache.stamp.len() {
             if cls_cache.stamp[cid] != cls_cache.epoch {
-                let mut cb = [0.0f32; MAX_WORDS];
-                let mut cm = 0u32;
-                let mut any = false;
-                s.class(e.class).words(|t| {
-                    let pre = begins(t);
-                    let row = m.get(t);
-                    if row.is_none() && pre == 0.0 {
-                        return;
-                    }
-                    for i in 0..nt {
-                        let mut r = row.map_or(0.0, |r| r[i]);
-                        if i == nt - 1 {
-                            r = r.max(pre);
-                        }
-                        if r > 0.0 {
-                            any = true;
-                            cb[i] = cb[i].max(r * 0.8);
-                            if (r >= 0.85 || (i == nt - 1 && pre > 0.0 && exp[i].chars >= 4.0)) && i < 32 {
-                                cm |= 1 << i;
-                            }
-                        }
-                    }
-                });
+                let (any, cm, cb) = score_class_words(s, e.class, nt, pchars, m, &begins);
                 cls_cache.stamp[cid] = cls_cache.epoch;
                 cls_cache.any[cid] = any as u8;
                 cls_cache.cm[cid] = cm;
@@ -1582,29 +1632,19 @@ fn run(
                 }
             }
         } else {
-            let mut cm = 0u32;
-            s.class(e.class).words(|t| {
-                let pre = begins(t);
-                let row = m.get(t);
-                if row.is_none() && pre == 0.0 {
-                    return;
-                }
-                for i in 0..nt {
-                    let mut r = row.map_or(0.0, |r| r[i]);
-                    if i == nt - 1 {
-                        r = r.max(pre);
-                    }
-                    if r > 0.0 {
-                        by_name = true;
-                        best[i] = best[i].max(r * 0.8);
-                        if (r >= 0.85 || (i == nt - 1 && pre > 0.0 && exp[i].chars >= 4.0)) && i < 32 {
-                            cm |= 1 << i;
-                            cls[i] = true;
-                        }
-                    }
-                }
-            });
+            let (any, cm, cb) = score_class_words(s, e.class, nt, pchars, m, &begins);
             any_cls = cm != 0;
+            if any {
+                by_name = true;
+                for i in 0..nt {
+                    if cb[i] > 0.0 {
+                        best[i] = best[i].max(cb[i]);
+                    }
+                    if i < 32 && cm & (1 << i) != 0 {
+                        cls[i] = true;
+                    }
+                }
+            }
         }
         let kind_hit = any_cls && nums.is_empty() && cls[..nt].iter().all(|&c| c);
         // the kind and a town ("Apotheke Mödling"): words for what it is, the others where it lies (not its name)
@@ -1703,9 +1743,9 @@ fn run(
         // as a low-weight kind mismatch rather than a missing street word.
         let mut kind_swaps = 0u32;
         if e.kind == 1 && kind_mask != 0 && (name_mask & !kind_mask) != 0 {
-            for i in 0..nt.min(32) {
-                if best[i] <= 0.0 && (kind_mask & (1 << i) != 0) {
-                    best[i] = 0.30;
+            for (i, b) in best.iter_mut().enumerate().take(nt.min(32)) {
+                if *b <= 0.0 && (kind_mask & (1 << i) != 0) {
+                    *b = 0.30;
                     kind_swaps += 1;
                 }
             }
@@ -1754,9 +1794,9 @@ fn run(
                 || s.lang_name(id, "fr").is_some_and(|sid| matches_full(sid, &mut alt_buf))
                 || s.lang_name(id, "it").is_some_and(|sid| matches_full(sid, &mut alt_buf))
             {
-                for i in 0..nt {
+                for (i, b) in best.iter_mut().enumerate().take(nt) {
                     if i < 32 && alt_mask & (1 << i) != 0 {
-                        best[i] = best[i].max(1.0);
+                        *b = b.max(1.0);
                     }
                 }
                 cov = 1.0;
@@ -2020,4 +2060,27 @@ fn run(
         push_dedup(&hits[split..]);
     }
     (out, full, kind_full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_comma_mask_is_positional_when_words_repeat() {
+        let p = text::parse("Am Graben 5, Wesel am Rhein");
+        let (ws, cw) = words_cached(&p.text, p.comma_at, text::DE);
+        assert_eq!(ws.as_slice(), &["am", "graben", "wesel", "am", "rhein"]);
+        assert_eq!(cw, Some(2));
+        let mut mask = 0u32;
+        for i in cw.unwrap()..ws.len() {
+            mask |= 1 << i;
+        }
+        assert_eq!(mask, 0b11100);
+        let mut refs: Vec<&str> = ws.iter().map(String::as_str).collect();
+        strip_de_place_qualifiers(&mut refs, &mut mask);
+        // Pre-comma "am" in "Am Graben" stays untouched; only post-comma "am" in "Wesel am Rhein" is stripped.
+        assert_eq!(refs, vec!["am", "graben", "wesel", "rhein"]);
+        assert_eq!(mask, 0b1100);
+    }
 }

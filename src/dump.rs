@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 /// Languages whose `name:xx` is indexed besides the local name and the English one.
 pub static NAME_LANGS: OnceLock<Vec<String>> = OnceLock::new();
 
+#[allow(clippy::large_enum_variant)] // 99.9999% of events are Place; boxing would add ~100M allocs per planet build
 pub enum Event {
     /// when the data was exported
     Header(String),

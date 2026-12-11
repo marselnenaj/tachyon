@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.22 (2026-12-11)
+
+Codebase cleanup, bug fixes, and zero-warning clippy pass. Fixed positional post-comma word tracking when the same word appears before and after a comma, fixed thread-local `WORDS` cache thrashing across multi-shard queries, added zero-allocation ASCII fast paths in query folding/parsing, removed dead code, and eliminated all 18 clippy warnings across all targets and features. Zero accuracy or throughput regressions against `v0.1.21`, 100% compatible with existing `v3` shards.
+
+### Fixed
+- **Positional `after_comma_mask` (`src/text.rs`, `src/search.rs`):** `text::Parsed` now records the exact byte offset (`comma_at`) after the first comma instead of re-parsing the post-comma substring on every shard and matching words by value. Queries where the same word appears both before and after a comma (such as `Am Graben 5, Wesel am Rhein`) no longer mark pre-comma street words as post-comma place words.
+- **Thread-local `WORDS` cache thrashing (`src/search.rs`, `src/text.rs`):** Expanded `WORDS` to a 4-slot cache (keyed by text and `comma_at`) and trimmed the trailing space from `Parsed::text`, stopping `words_of(&p.q)` and `words_of(&parsed.text)` from evicting each other on every shard of a multi-shard query.
+
+### Improved
+- **ASCII fast paths (`src/text.rs`):** Added a byte-level ASCII fast path in `fold()`, skipped heap allocations in `normalize_numbers()` / `parse_for()` on ASCII queries, and avoided per-word `char_indices().collect()` allocations on ASCII tokens.
+- **Cleanup and 0 clippy warnings (`src/`):** Removed unused `World::hit_tags()` and `Shard::level_bytes()`, replaced the 8-tuple / 5-tuple dedup entries in `World::merge()` with named structs (`SeenHit`, `SeenNum`), unified HTTP response formatting in `serve.rs` (`write_http_response`), factored class-word scoring into a cold helper (`score_class_words`), grouped `osm::to_place()` geometry args (`OsmGeom`), clarified `compose.yml` shard comments, and resolved all 18 `cargo clippy --all-targets --all-features -- -D warnings` warnings.
+- **Tests (`src/text.rs`, `src/search.rs`):** Added unit tests for `Parsed::comma_at`, ASCII `fold()` parity, and positional `after_comma_mask` (`95/95` tests passing).
+
 ## 0.1.21 (2026-12-11)
 
 German place-name qualifier normalization for abbreviated prepositions (`Limburg a d Lahn`, `Bad Homburg v d Hoehe`, `Au i d Hallertau`, `Altdorf b. Nuernberg`), municipal spa/resort prefixes (`Kurort Oybin`, `Ostseebad Boltenhagen`), and overspecific post-comma city suffixes (`Wesel am Rhein`, `Bad Wildbad im Schwarzwald`). Zero accuracy or throughput regressions against `v0.1.20`, 100% compatible with existing `v3` shards.

@@ -2,7 +2,7 @@
 #
 # Usage:
 #   docker compose up                            # Austria (at) by default
-#   TACHYON_SHARDS="at de ch" docker compose up  # any space-separated country codes (+ optional "world")
+#   TACHYON_SHARDS="at de ch" docker compose up  # country shards hold streets & house numbers; "world" holds cities/landmarks only
 #
 # Query:
 #   curl 'http://127.0.0.1:8789/api?q=stephansp&lat=48.21&lon=16.37&limit=1'

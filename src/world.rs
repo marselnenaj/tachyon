@@ -693,31 +693,47 @@ impl World {
     fn merge(&self, p: &Query, mut hits: Vec<Hit>) -> Vec<Hit> {
         let t = std::time::Instant::now();
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        struct SeenHit {
+            osm_type: u8,
+            osm_id: u64,
+            shard: u16,
+            name: u32,
+            x: i32,
+            y: i32,
+            town: u32,
+            kind: u8,
+        }
+        struct SeenNum {
+            shard: u16,
+            name: u32,
+            num: String,
+            x: i32,
+            y: i32,
+        }
         // an entry of the world shard is also in its country's shard: once
         let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
-        // (OpenStreetMap type and id, shard, name's string number, point, street town, kind): names are compared
-        // by number within a shard (each string is there once) and as text only between shards, and only when the
-        // points are near and share the same feature kind (so a street never suppresses a nearby same-named locality)
-        let mut seen: Vec<(u8, u64, u16, u32, i32, i32, u32, u8)> = Vec::new();
-        // (shard, street's name, number, point): the same address from two sources, or from two pieces of one
-        // street, once
-        let mut seen_num: Vec<(u16, u32, String, i32, i32)> = Vec::new();
+        // Names are compared by string ID within a shard (each string is stored once) and as text only between
+        // shards, and only when the points are near and share the same feature kind (so a street never suppresses
+        // a nearby same-named locality).
+        let mut seen: Vec<SeenHit> = Vec::new();
+        // Same address from two sources, or from two pieces of one street, once.
+        let mut seen_num: Vec<SeenNum> = Vec::new();
         let (mut a, mut b) = (String::new(), String::new());
         for h in hits {
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
             if h.num != NONE {
                 let n = s.num(&e, h.num).map(|n| n.0).unwrap_or_default();
-                let near = |k: &(u16, u32, String, i32, i32)| search::metres(k.3 as f64 / UNIT, k.4 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 150.0;
-                if seen_num.iter().any(|k| k.0 == h.shard && k.1 == e.name && k.2 == n && near(k)) {
+                let near = |k: &SeenNum| search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 150.0;
+                if seen_num.iter().any(|k| k.shard == h.shard && k.name == e.name && k.num == n && near(k)) {
                     continue;
                 }
-                seen_num.push((h.shard, e.name, n, h.x, h.y));
+                seen_num.push(SeenNum { shard: h.shard, name: e.name, num: n, x: h.x, y: h.y });
             }
             // (a street's town)
             let town = if e.kind == 1 && e.adm != NONE { s.adm(e.adm).city } else { NONE };
-            let same = |k: &(u8, u64, u16, u32, i32, i32, u32, u8), a: &mut String, b: &mut String| {
-                if e.osm_id != 0 && k.0 == e.osm_type && k.1 == e.osm_id && h.num == NONE {
+            let same = |k: &SeenHit, a: &mut String, b: &mut String| {
+                if e.osm_id != 0 && k.osm_type == e.osm_type && k.osm_id == e.osm_id && h.num == NONE {
                     return true;
                 }
                 if h.num != NONE {
@@ -725,25 +741,34 @@ impl World {
                 }
                 // one street, one answer: the pieces of a street with the same name in the same town, however far
                 // apart (the best piece first)
-                if e.kind == 1 && k.2 == h.shard && k.3 == e.name && k.6 != NONE && k.6 == town {
+                if e.kind == 1 && k.shard == h.shard && k.name == e.name && k.town != NONE && k.town == town {
                     return true;
                 }
-                if k.7 != e.kind {
+                if k.kind != e.kind {
                     return false;
                 }
-                if search::metres(k.4 as f64 / UNIT, k.5 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) >= 400.0 {
+                if search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) >= 400.0 {
                     return false;
                 }
-                if k.2 == h.shard {
-                    return k.3 == e.name;
+                if k.shard == h.shard {
+                    return k.name == e.name;
                 }
-                self.shards[k.2 as usize].strs().get(k.3, a) == s.strs().get(e.name, b)
+                self.shards[k.shard as usize].strs().get(k.name, a) == s.strs().get(e.name, b)
             };
             if seen.iter().any(|k| same(k, &mut a, &mut b)) {
                 continue;
             }
             if h.num == NONE {
-                seen.push((e.osm_type, e.osm_id, h.shard, e.name, h.x, h.y, town, e.kind));
+                seen.push(SeenHit {
+                    osm_type: e.osm_type,
+                    osm_id: e.osm_id,
+                    shard: h.shard,
+                    name: e.name,
+                    x: h.x,
+                    y: h.y,
+                    town,
+                    kind: e.kind,
+                });
             }
             out.push(h);
             if out.len() >= p.limit {
@@ -1309,19 +1334,6 @@ impl Filter {
 }
 
 impl World {
-    /// The tag, type and country an answer is given as in Photon's JSON.
-    pub fn hit_tags(&self, h: &Hit) -> (String, String, &'static str, String) {
-        let s = &self.shards[h.shard as usize];
-        let e = s.ent(h.ent);
-        let cc = if e.adm != NONE { s.str(s.adm(e.adm).cc).unwrap_or_default() } else { s.meta.cc.clone() };
-        if h.num != NONE {
-            return ("place".into(), "house".into(), "house", cc);
-        }
-        let class = s.class(e.class);
-        let t = ATYPE[ent_atype(&e)];
-        (s.str(class.key).unwrap_or_default(), s.str(class.value).unwrap_or_default(), t, cc)
-    }
-
     /// Whether an answer passes Photon's filters (zero heap allocations on the hot path).
     pub fn keeps(&self, f: &Filter, h: &Hit) -> bool {
         if f.is_empty() {

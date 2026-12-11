@@ -589,7 +589,7 @@ impl<'a> Fc<'a> {
         let Some(&off) = self.blocks.get(id as usize / FC_BLOCK) else { return };
         let mut p = off as usize;
         while id < hi {
-            if id as usize % FC_BLOCK == 0 {
+            if (id as usize).is_multiple_of(FC_BLOCK) {
                 let n = get(self.data, &mut p) as usize;
                 let Some(first) = self.data.get(p..p.saturating_add(n)) else { return };
                 v.clear();
@@ -950,11 +950,6 @@ impl Shard {
         }
         Ok(())
     }
-    /// Bytes of the sections of a warm level (0 or 1).
-    pub fn level_bytes(&self, level: u8) -> usize {
-        let secs: &[Sec] = if level == 0 { &LEVEL0 } else { &LEVEL1 };
-        secs.iter().map(|&s| self.sec[s as usize].1).sum()
-    }
     /// Reads the sections of a warm level into memory, in file order, at most `budget` bytes (it is lowered by
     /// what was read). Returns the bytes read. The pages are read ahead in large pieces, which a disk does far
     /// faster than the single pages a cold search faults in one after the other.
@@ -1104,7 +1099,7 @@ impl Shard {
         }
     }
     #[inline]
-    fn ent_raw(&self, id: u32, mut out_toks: Option<&mut [u32; 96]>, cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
+    fn ent_raw(&self, id: u32, out_toks: Option<&mut [u32; 96]>, cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
         let blocks: &[u64] = cast(self.s(Sec::EntBlocks));
         let data = self.s(Sec::EntData);
         let blk = id as usize / ENT_BLOCK;
@@ -1164,11 +1159,11 @@ impl Shard {
         let start = p;
         let total = e.nn as usize + e.nx as usize + e.nc as usize;
         let mut ntok = 0usize;
-        if let Some(out) = out_toks.as_deref_mut() {
+        if let Some(out) = out_toks {
             for k in 0..total {
                 let t = get(b, &mut p) as u32;
-                if k < 96 {
-                    out[k] = t;
+                if let Some(slot) = out.get_mut(k) {
+                    *slot = t;
                     ntok = k + 1;
                 }
             }
