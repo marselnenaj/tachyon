@@ -209,7 +209,17 @@ const ABBR_FR: &[(&str, &str)] = &[
     ("general", "gal"),
 ];
 const ABBR_NL: &[(&str, &str)] = &[("str", "straat"), ("st", "sint"), ("dr", "dokter")];
-const ABBR_ES: &[(&str, &str)] = &[("avenida", "av"), ("avda", "av"), ("doctor", "dr"), ("santa", "sta")];
+const ABBR_ES: &[(&str, &str)] = &[
+    ("avenida", "av"),
+    ("avda", "av"),
+    ("doctor", "dr"),
+    ("santa", "sta"),
+    // Expanded to full OSM form so existing v3 shards work without rebuilding
+    ("pje", "pasaje"),
+    ("psje", "pasaje"),
+    ("gral", "general"),
+    ("pdte", "presidente"),
+];
 const ABBR_PT: &[(&str, &str)] = &[("avenida", "av"), ("doutor", "dr"), ("rua", "r"), ("santa", "sta")];
 const ABBR_IT: &[(&str, &str)] = &[("piazza", "pza"), ("santa", "sta"), ("dottor", "dr")];
 
@@ -468,6 +478,57 @@ pub fn parse(q: &str) -> Parsed {
     parse_for(q, false)
 }
 
+/// Strips an attached house-number prefix (`N°681`, `Nº681`, `Nr.12`, `No.12`) and returns the number tail.
+fn strip_num_prefix(raw: &str) -> Option<&str> {
+    let b = raw.as_bytes();
+    if b.len() < 3 || !matches!(b[0], b'n' | b'N') {
+        return None;
+    }
+    let rest = if let Some(r) = raw[1..].strip_prefix('°').or_else(|| raw[1..].strip_prefix('º')) {
+        r
+    } else if matches!(b[1], b'r' | b'R' | b'o' | b'O') && b.get(2) == Some(&b'.') {
+        &raw[3..]
+    } else {
+        return None;
+    };
+    let rest = rest.trim_matches(|c: char| !c.is_alphanumeric());
+    rest.starts_with(|c: char| c.is_ascii_digit()).then_some(rest)
+}
+
+/// Standalone house-number prefix (`N° 681`, `Nº 681`, `Nr. 12`, `No. 12`) immediately before a number token.
+fn is_standalone_num_prefix(raw: &str, seg_has_text: bool) -> bool {
+    let clean = raw.trim_end_matches([',', ';']);
+    clean.eq_ignore_ascii_case("n°")
+        || clean.eq_ignore_ascii_case("nº")
+        || clean.eq_ignore_ascii_case("nr.")
+        || clean.eq_ignore_ascii_case("nr")
+        || clean.eq_ignore_ascii_case("no.")
+        || (seg_has_text && clean.eq_ignore_ascii_case("no"))
+}
+
+/// Apartment / unit designator (`Depto 503`, `Apt 4`, `Top 5`, `Stiege 2`, `Tür 12`, `Whg 4`, `Suite 200`,
+/// `Unit 5`, `Piso 3`, `Of 204`) stripped only after a house number was already seen in the query.
+fn is_unit_label(t: &str) -> bool {
+    t.eq_ignore_ascii_case("depto")
+        || t.eq_ignore_ascii_case("dpto")
+        || t.eq_ignore_ascii_case("dept")
+        || t.eq_ignore_ascii_case("apt")
+        || t.eq_ignore_ascii_case("apto")
+        || t.eq_ignore_ascii_case("suite")
+        || t.eq_ignore_ascii_case("unit")
+        || t.eq_ignore_ascii_case("top")
+        || t.eq_ignore_ascii_case("stiege")
+        || t.eq_ignore_ascii_case("tuer")
+        || t == "tür"
+        || t == "Tür"
+        || t == "TÜR"
+        || t.eq_ignore_ascii_case("whg")
+        || t.eq_ignore_ascii_case("wohnung")
+        || t.eq_ignore_ascii_case("piso")
+        || t.eq_ignore_ascii_case("of")
+        || t.eq_ignore_ascii_case("oficina")
+}
+
 /// Like `parse`, with country-specific postcode merging enabled when `nl_postcodes` is true (`3521 CB` -> `3521cb`).
 pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
     let owned;
@@ -537,9 +598,27 @@ pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
                 }
             }
             attach_letter = false;
-            if t.starts_with(|c: char| c.is_ascii_digit()) {
-                let lead = t.bytes().take_while(u8::is_ascii_digit).count();
-                let norm = crate::build::norm_num(t);
+            // Standalone house-number prefix before a digit token ("N° 681", "Nr. 12", "No. 12")
+            if is_standalone_num_prefix(raw, seg_has_text)
+                && next.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                continue;
+            }
+            // Trailing apartment / unit designator + number after a house number ("DEPTO 503", "Top 5", "Apt 4")
+            if !out.nums.is_empty()
+                && is_unit_label(t)
+                && next.is_some_and(|n| {
+                    n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().take_while(u8::is_ascii_digit).count() <= 4
+                })
+            {
+                skip_next = true;
+                continue;
+            }
+            // Attached house-number prefix ("N°681", "Nº681", "Nr.12", "No.12")
+            let num_tok = strip_num_prefix(raw).or_else(|| t.starts_with(|c: char| c.is_ascii_digit()).then_some(t));
+            if let Some(ntok) = num_tok {
+                let lead = ntok.bytes().take_while(u8::is_ascii_digit).count();
+                let norm = crate::build::norm_num(ntok);
                 // Attach a following single ASCII letter ("12 a" -> "12a") when the token ends with a digit
                 // and is not a standalone postcode before any street or place text.
                 let trailing_digit = norm.bytes().last().is_some_and(|b| b.is_ascii_digit());
@@ -547,7 +626,7 @@ pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
                 attach_letter = trailing_digit && !postcode_like;
                 out.nums.push((norm, lead));
                 // (a word after a dash stays text: "3-chome")
-                for part in t.split(['-', '/', '.']).skip(1) {
+                for part in ntok.split(['-', '/', '.']).skip(1) {
                     if part.chars().count() >= 2 && part.chars().all(char::is_alphabetic) {
                         out.text.push_str(part);
                         out.text.push(' ');
@@ -556,6 +635,22 @@ pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
                     }
                 }
                 continue;
+            }
+            // Missing space after abbreviation dot before house number ("Giesbergstr.27", "Hauptstr.12a")
+            if let Some((left, right)) = t.rsplit_once('.') {
+                let lead = right.bytes().take_while(u8::is_ascii_digit).count();
+                if left.len() >= 3
+                    && left.chars().last().is_some_and(char::is_alphabetic)
+                    && (1..=4).contains(&lead)
+                    && right.len() - lead <= 2
+                    && right[lead..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    out.text.push_str(left);
+                    out.text.push(' ');
+                    out.nums.push((crate::build::norm_num(right), lead));
+                    seg_has_text = true;
+                    continue;
+                }
             }
             // a number at the end of a run of characters without spaces: digits, then dashes and digits
             if !t.is_ascii() && t.as_bytes().last().is_some_and(u8::is_ascii_digit) {
@@ -823,7 +918,7 @@ const STREET_KIND_EN: &[&str] = &[
     "st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy",
 ];
 const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage"];
-const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "camino", "carrera", "ronda"];
+const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
 const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
 
@@ -1075,6 +1170,31 @@ mod tests {
         assert_eq!(words(&p.text[..at], DE), vec!["berlin"]);
         assert!(words(&p.text[at..], DE).is_empty());
         assert_eq!(parse("Stephansplatz Wien").comma_at, None);
+        // house-number prefixes (N°/Nº/Nr./No.), unit/apartment designators after a house number,
+        // and missing space after abbreviation dot before house number
+        let p = parse("PJE. LAS ACACIAS N°681 DEPTO 503, Santiago");
+        assert_eq!(p.nums, vec![("681".to_string(), 3)]);
+        assert_eq!(words(&p.text, ES), vec!["pasaje", "las", "acacias", "santiago"]);
+        let p = parse("Gral. Baquedano Nº 42 Piso 3");
+        assert_eq!(p.nums, vec![("42".to_string(), 2)]);
+        assert_eq!(words(&p.text, ES), vec!["general", "baquedano"]);
+        let p = parse("Pdte. Riesco 5561 Of 204");
+        assert_eq!(p.nums, vec![("5561".to_string(), 4)]);
+        assert_eq!(words(&p.text, ES), vec!["presidente", "riesco"]);
+        let p = parse("Mariahilfer Straße 120 Top 5, 1070 Wien");
+        assert_eq!(p.nums, vec![("120".to_string(), 3), ("1070".to_string(), 4)]);
+        assert_eq!(words(&p.text, DE), vec!["mariahilfer", "strasse", "wien"]);
+        let p = parse("Hauptstraße Nr. 12 Tür 4");
+        assert_eq!(p.nums, vec![("12".to_string(), 2)]);
+        assert_eq!(words(&p.text, DE), vec!["hauptstrasse"]);
+        // unit word before any house number stays street name
+        let p = parse("Top Street 5");
+        assert_eq!(p.nums, vec![("5".to_string(), 1)]);
+        assert_eq!(words(&p.text, EN), vec!["top", "st"]);
+        // missing space after abbreviation dot before house number
+        let p = parse("Giesbergstr.27, 34117 Kassel");
+        assert_eq!(p.nums, vec![("27".to_string(), 2), ("34117".to_string(), 5)]);
+        assert_eq!(words(&p.text, DE), vec!["giesbergstrasse", "kassel"]);
     }
     #[test]
     fn folds() {

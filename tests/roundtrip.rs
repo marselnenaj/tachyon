@@ -2881,3 +2881,201 @@ fn world_shard_landmark_prefers_country_shard_address() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn numeric_postcode_disambiguation_leading_zero_rescue_and_comma_swap_guard() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-pc-and-swap", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("de", text::DE);
+
+    // 1. Same street name in two districts of Berlin: higher-importance 10963 vs explicit 13593
+    for (pc, district, imp, id, lon, lat) in [
+        ("10963", "Kreuzberg", 0.35, 3001, 13.385, 52.502),
+        ("13593", "Wilhelmstadt", 0.10, 3002, 13.195, 52.521),
+    ] {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "secondary".into(),
+            names: vec!["Wilhelmstraße".into()],
+            postcode: pc.into(),
+            city: "Berlin".into(),
+            district: district.into(),
+            cc: "de".into(),
+            lon,
+            lat,
+            importance: imp,
+            osm_type: b'W',
+            osm_id: id,
+            ..Default::default()
+        });
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Wilhelmstraße".into(),
+            housenumber: "36".into(),
+            postcode: pc.into(),
+            city: "Berlin".into(),
+            district: district.into(),
+            cc: "de".into(),
+            lon,
+            lat,
+            osm_type: b'N',
+            osm_id: id + 100,
+            ..Default::default()
+        });
+    }
+
+    // 2. Excel-truncated leading-zero eastern German postcode ("7980" -> "07980 Berga" vs "79736 Rickenbach")
+    for (pc, city, id, lon, lat) in [
+        ("07980", "Berga", 3003, 12.178, 50.762),
+        ("79736", "Rickenbach", 3004, 7.978, 47.618),
+    ] {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Hauptstraße".into()],
+            postcode: pc.into(),
+            city: city.into(),
+            cc: "de".into(),
+            lon,
+            lat,
+            importance: 0.15,
+            osm_type: b'W',
+            osm_id: id,
+            ..Default::default()
+        });
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Hauptstraße".into(),
+            housenumber: "2".into(),
+            postcode: pc.into(),
+            city: city.into(),
+            cc: "de".into(),
+            lon,
+            lat,
+            osm_type: b'N',
+            osm_id: id + 100,
+            ..Default::default()
+        });
+    }
+
+    // 3. Street/city swap across comma: "Erlangenstr. 16, 90765 Fuerth" must NOT pick "Fürther Straße, 91058 Erlangen"
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "tertiary".into(),
+        names: vec!["Fürther Straße".into()],
+        postcode: "91058".into(),
+        city: "Erlangen".into(),
+        cc: "de".into(),
+        lon: 11.005,
+        lat: 49.575,
+        importance: 0.30,
+        osm_type: b'W',
+        osm_id: 3005,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Fürther Straße".into(),
+        housenumber: "16".into(),
+        postcode: "91058".into(),
+        city: "Erlangen".into(),
+        cc: "de".into(),
+        lon: 11.005,
+        lat: 49.575,
+        osm_type: b'N',
+        osm_id: 3105,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "primary".into(),
+        names: vec!["Erlanger Straße".into()],
+        postcode: "90765".into(),
+        city: "Fürth".into(),
+        cc: "de".into(),
+        lon: 10.990,
+        lat: 49.490,
+        importance: 0.25,
+        osm_type: b'W',
+        osm_id: 3006,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Erlanger Straße".into(),
+        housenumber: "16".into(),
+        postcode: "90765".into(),
+        city: "Fürth".into(),
+        cc: "de".into(),
+        lon: 10.990,
+        lat: 49.490,
+        osm_type: b'N',
+        osm_id: 3106,
+        ..Default::default()
+    });
+    // Town-first query whose town ends in a topographic suffix ("-berg"): must NOT trigger swapped_street
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Dorfanger".into()],
+        postcode: "3664".into(),
+        city: "Steinberg".into(),
+        cc: "de".into(),
+        lon: 15.168,
+        lat: 48.383,
+        importance: 0.20,
+        osm_type: b'W',
+        osm_id: 3007,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Dorfanger".into(),
+        housenumber: "14".into(),
+        postcode: "3664".into(),
+        city: "Steinberg".into(),
+        cc: "de".into(),
+        lon: 15.168,
+        lat: 48.383,
+        osm_type: b'N',
+        osm_id: 3107,
+        ..Default::default()
+    });
+    b.finish(&dir.join("de.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let s = &w.shards[0];
+
+    let hits = w.search(&Query { q: "Wilhelmstr. 36, 13593 Berlin".into(), limit: 2, typos: true, ..Default::default() });
+    assert_eq!(s.str(s.ent(hits[0].ent).postcode).as_deref(), Some("13593"));
+
+    let hits = w.search(&Query { q: "Hauptstr. 2, 7980 Berga".into(), limit: 2, typos: true, ..Default::default() });
+    assert_eq!(s.str(s.ent(hits[0].ent).postcode).as_deref(), Some("07980"));
+
+    let hits = w.search(&Query { q: "Erlangenstr. 16, 90765 Fuerth".into(), limit: 2, typos: true, ..Default::default() });
+    let e0 = s.ent(hits[0].ent);
+    assert_eq!(s.str(e0.name).as_deref(), Some("Erlanger Straße"));
+    assert_eq!(s.str(e0.postcode).as_deref(), Some("90765"));
+
+    let hits = w.search(&Query { q: "Steinberg, Dorfanger 14".into(), limit: 2, typos: true, ..Default::default() });
+    assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some("Dorfanger"));
+    assert_ne!(hits[0].num, u32::MAX);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

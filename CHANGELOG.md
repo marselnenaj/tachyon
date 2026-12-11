@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.25 (2026-12-11)
+
+Major real-world address accuracy improvements for numeric postcodes, comma-separated street/city swaps, Spanish/Latin American address conventions, and unit/apartment suffixes, plus cross-shard landmark address enrichment from PR `#40`. Zero accuracy regressions across `AT view-8` (`1,358/1,437`), `DE view-8` (`1,372/1,463`), and `AT rev-8` (`329/434`), zero throughput regression, and 100% compatible with existing `v3` shards (no shard rebuild needed). Thanks to @weiserhase for PR `#40`, Torsten Schneider for the 29,503-address German evaluation dataset, and Denis Berroeta for the Chilean address geocoding write-up.
+
+### Fixed
+- **Stronger numeric postcode disambiguation and leading-zero rescue (`src/search.rs`):** Raised exact numeric postcode scoring (`+0.3 -> +1.5`, matching UK/NL postcode weight) and added same-length mismatch penalties (`-0.8` within the same 2-digit postcode region, `-1.5` in a different region) so same-named streets or towns in another postcode (such as `13593 Berlin` vs `10963 Berlin` or `93489 Schorndorf` vs `73614 Schorndorf`) no longer outrank the requested postcode. Added a `+1.0` rescue for 4-digit queries matching a 5-digit postcode with a stripped leading zero (e.g. Excel-exported eastern German postcodes like `7980 -> 07980` or `1809 -> 01809`, checked after house-number matching so 4-digit house numbers stay unaffected). Entries without an OSM postcode are not penalized.
+- **Comma street/city swap guard (`src/search.rs`):** When a comma separates `<street>, <city>` and a street-kind token or genuine street suffix (`STREET_KIND_*`, excluding topographic town suffixes like `-berg` or `-hof`) appears strictly before the comma, candidate streets that match only post-comma words in their display name (e.g. `Erlangenstr. 16, 90765 Fuerth` matching `Fürther Straße, 91058 Erlangen`) are penalized (`-2.5`), excluded from `full` short-circuiting so typo lookup finds the real street, and blocked from handing out house numbers.
+- **Cross-shard landmark address lookup (`#40`, `src/world.rs`):** Merged PR `#40` (`World::country_copy()`) so landmarks returned from `world.idx` still pull `street` and `housenumber` from their owning country shard even when `search_view` did not query that shard, and gated the grid lookup to `e.kind == 2` (POIs/landmarks) so city/place hits never fault in foreign shard grid cells.
+
+### Improved
+- **House-number prefixes, glued abbreviation dots, and apartment/unit suffixes (`src/text.rs`):**
+  - Strips attached and standalone house-number markers (`N°681`, `Nº 681`, `Nr. 12`, `No. 12`) cleanly into `Parsed::nums`.
+  - Splits missing spaces after street abbreviation dots before house numbers (`Giesbergstr.27`, `Hauptstr.12a`).
+  - Strips trailing apartment, floor, and unit designators + numbers (`DEPTO 503`, `DPTO`, `APT`, `APTO`, `TOP 5`, `STIEGE 2`, `TÜR 12`, `WHG 4`, `SUITE 200`, `UNIT 5`, `PISO 3`, `OF 204`) only after a house number has already been parsed, preserving street names such as `Top Street 5`.
+- **Spanish/Latin American street abbreviations (`src/text.rs`):** Added `pje`/`psje -> pasaje`, `gral -> general`, `pdte -> presidente` to `ABBR_ES` and `pasaje` to `STREET_KIND_ES` (mapped to full OSM forms so existing `v3` shards benefit immediately without rebuilding).
+- **Tests (`src/text.rs`, `tests/roundtrip.rs`):** Added unit tests for `N°`/`Nr.`/`No.`, `str.27`, unit/apartment stripping, and Spanish abbreviations, plus integration tests for numeric postcode disambiguation, leading-zero rescue, comma swap guard, and town-first `-berg` queries (`99/99` tests passing).
+
+### Evaluation (`v0.1.24` vs `v0.1.25`, release build)
+- **29,503-address German outlier set (117 previously >10 km hits):** Fixed **89 of 115** outliers (`<1 km`: `2 -> 80`, `<5 km`: `2 -> 91`, `>=10 km`: `115 -> 24`, with 0 regressions; 52/80 five-digit PLZ hits and 28/37 Excel-truncated 4-digit leading-zero PLZ hits now land under 1 km).
+- **Sealed accuracy benchmarks:** `AT view-8` `1,358/1,437` (`+0.000`), `DE view-8` `1,372/1,463` (`+0.000`), `AT rev-8` `329/434` (`+0.000`) - zero regressions.
+- **Warm interleaved A/B throughput (`A -> B -> A -> B`, `--cache 0`):** `DE forward` `10,628.6 req/s` (`+0.1%` RPS, `-0.6%` CPU), `DE typo/half` `10,067.7 req/s` (`-0.5%`), `AT reverse` `12,025.1 req/s` (`-0.2%` CPU).
+
 ## 0.1.24 (2026-12-11)
 
 Fixed landmark hits from `world.idx` losing `street` and `housenumber` properties when the country shard carries them (`#39`). Zero accuracy or throughput regressions against `v0.1.23`, 100% compatible with existing `v3` shards (no shard rebuild needed). Thanks to @bator for the clear A/B comparison and bug report.

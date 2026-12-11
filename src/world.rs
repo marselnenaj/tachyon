@@ -830,7 +830,9 @@ impl World {
     fn country_copy(&self, h: Hit) -> Hit {
         let g = &self.shards[h.shard as usize];
         let e = g.ent(h.ent);
-        if h.num != NONE || e.osm_id == 0 || e.adm == NONE {
+        // Only POIs/landmarks (`kind == 2`) had street/housenumber stripped in `world.idx`;
+        // skip places (`kind == 0`) so city hits do not fault in foreign country grid cells.
+        if h.num != NONE || e.kind != 2 || e.osm_id == 0 || e.adm == NONE {
             return h;
         }
         let Some(cc) = g.str(g.adm(e.adm).cc) else { return h };

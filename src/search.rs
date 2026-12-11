@@ -1471,6 +1471,18 @@ fn run(
             dup_mask |= 1 << i;
         }
     }
+    let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
+    let before_comma_mask = if after_comma_mask != 0 { query_mask & !after_comma_mask } else { 0 };
+    // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
+    // strictly before the comma, a candidate street matching only post-comma words in its display name has
+    // swapped street and city across the comma (e.g. "Erlangenstr. 16, 90765 Fuerth" -> "Fürther Straße, Erlangen").
+    let pre_has_street = before_comma_mask != 0
+        && (kind_mask & after_comma_mask) == 0
+        && ((kind_mask & before_comma_mask) != 0
+            || words.iter().enumerate().take(32).any(|(i, w)| {
+                (before_comma_mask & (1 << i)) != 0
+                    && text::split_suffix(w, s.meta.langs).is_some_and(|(_, suf)| text::is_street_kind(suf, s.meta.langs))
+            }));
     let mut cursor = (usize::MAX, 0usize, 0usize);
     let pos_geo = p.lon.zip(p.lat).map(|(lon, lat)| {
         let kx = 111_320.0 * lat.to_radians().cos();
@@ -1765,8 +1777,16 @@ fn run(
             && unmatched == 0
             && e.adm != NONE
             && (0..nt).all(|i| cls[i] || (named_before & (1 << i) == 0 && (adm_all_exact & (1 << i) != 0)));
-        full |= unmatched == 0 && kind_swaps == 0 && !only_street_kind;
-        kind_full |= unmatched == 0 && !only_street_kind;
+        // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
+        // strictly before the comma, a candidate street matching only post-comma words in its display name has
+        // swapped street and city across the comma: never treat it as a full match (which would short-circuit typo
+        // lookup for the real street), penalize it, and never hand out its house numbers.
+        let swapped_street = e.kind == 1
+            && pre_has_street
+            && (name_mask & before_comma_mask & !kind_mask) == 0
+            && (name_mask & after_comma_mask) != 0;
+        full |= unmatched == 0 && kind_swaps == 0 && !only_street_kind && !swapped_street;
+        kind_full |= unmatched == 0 && !only_street_kind && !swapped_street;
         let nwc = (nw as u32).clamp(1, 32);
         let all_words = if nwc >= 32 { u32::MAX } else { (1u32 << nwc) - 1 };
         let mut cov = (covered & all_words).count_ones() as f32 / nwc as f32;
@@ -1869,12 +1889,16 @@ fn run(
         // when a distinctive (non-kind) query word is missing or words were dropped in `without_words`,
         // only allow house lookup if this street's own full display name matched (`cov >= 0.99`) with an
         // exact distinctive name word.
+        if swapped_street {
+            score -= 2.5;
+        }
         // A street whose own name matched via a typo/phonetic edit or street-kind swap (not exact or live prefix):
         // damp its house-number boost so a neighbouring 1-edit street cannot outrank an exact existing street
         // when a house number is unmapped.
         let street_typo = e.kind == 1 && (name_typo || kind_swaps > 0);
         let allow_street_house = e.kind != 1
             || (!only_street_kind
+                && !swapped_street
                 && ((unmatched_non_kind == 0 && partial.is_none())
                     || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
         for (k, (q, digits)) in nums.iter().enumerate() {
@@ -1903,7 +1927,7 @@ fn run(
                 continue;
             }
             if !postcode.is_empty() && postcode == q.as_str() {
-                score += 0.3;
+                score += 1.5;
                 (area_named, in_area) = (true, true);
                 continue;
             }
@@ -1959,12 +1983,31 @@ fn run(
                 score += 0.8;
                 continue;
             }
-            missing += 1;
-            // a number of four digits or more that is not the house number is a postcode
+            // A number of four digits or more that did not match a house number is a numeric postcode.
             if digits >= 4 && digits == q.len() {
                 area_named = true;
-                in_area |= postcode.len() >= 2 && postcode.get(..2) == q.get(..2);
+                if !postcode.is_empty() {
+                    if typing && postcode.starts_with(q.as_str()) {
+                        score += 0.6;
+                        in_area = true;
+                        continue;
+                    }
+                    // Rescue Excel-truncated leading-zero 5-digit postcodes (e.g. "7980" -> "07980" in eastern
+                    // Germany or "2138" -> "02138" on the US East Coast) when the 4-digit tail matches exactly.
+                    if digits == 4 && postcode.len() == 5 && postcode.as_bytes()[0] == b'0' && &postcode[1..] == q.as_str() {
+                        score += 1.0;
+                        in_area = true;
+                        continue;
+                    }
+                    if postcode.len() == q.len() {
+                        let same_region = postcode.len() >= 2 && postcode.get(..2) == q.get(..2);
+                        in_area |= same_region;
+                        score -= if same_region { 0.8 } else { 1.5 };
+                        continue;
+                    }
+                }
             }
+            missing += 1;
         }
         if partial.is_some() {
             if area_named && !in_area {
