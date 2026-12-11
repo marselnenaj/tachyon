@@ -134,6 +134,19 @@ pub fn get(b: &[u8], pos: &mut usize) -> u64 {
                 return ((x & 0x7f) as u64) | ((y as u64) << 7);
             }
         }
+        // three to eight bytes: load eight at once, end at the first clear high bit, pack the 7-bit groups
+        if let Some(w) = b.get(p..p + 8) {
+            let w = u64::from_le_bytes(w.try_into().unwrap());
+            let stop = !w & 0x8080_8080_8080_8080;
+            if stop != 0 {
+                let n = (stop.trailing_zeros() >> 3) + 1;
+                let w = w & (u64::MAX >> (64 - 8 * n)) & 0x7f7f_7f7f_7f7f_7f7f;
+                let w = (w & 0x007f_007f_007f_007f) | ((w & 0x7f00_7f00_7f00_7f00) >> 1);
+                let w = (w & 0x0000_3fff_0000_3fff) | ((w & 0x3fff_0000_3fff_0000) >> 2);
+                *pos = p + n as usize;
+                return (w & 0x0000_0000_0fff_ffff) | ((w & 0x0fff_ffff_0000_0000) >> 4);
+            }
+        }
     }
     get_slow(b, pos)
 }
@@ -1109,8 +1122,8 @@ impl Shard {
         let n = get(data, &mut p) as usize;
         let next_p = p + n;
         *cursor = (blk, idx + 1, next_p);
-        let b = &data[p..next_p];
-        let mut p = 0;
+        // read in the section, not a record slice, so `get` has eight bytes at a record's end
+        let b = data;
         let flags = b[p];
         p += 1;
         let mut e = Ent { kind: flags & 3, joined: flags & F_JOINED != 0, ..Default::default() };
@@ -1169,6 +1182,7 @@ impl Shard {
             e.num_off = get(b, &mut p);
             e.nnum = get(b, &mut p) as u32;
         }
+        assert!(p <= next_p, "an entry is longer than its record");
         (e, ntok)
     }
     pub fn adm(&self, id: u32) -> Adm<'_> {
@@ -1471,5 +1485,85 @@ impl Iterator for Postings<'_> {
         self.left -= 1;
         self.last += get(self.b, &mut self.pos) as u32;
         Some(self.last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `get` and `get_slow` return the same value and position.
+    fn same(b: &[u8], at: usize) {
+        let (mut p, mut q) = (at, at);
+        let (v, w) = (get(b, &mut p), get_slow(b, &mut q));
+        assert_eq!((v, p), (w, q), "at {at} of {b:?}");
+    }
+
+    #[test]
+    fn get_reads_what_the_loop_reads() {
+        // every length at the 7-bit borders: padded, and cut off anywhere
+        let mut values = vec![0u64, 1, u64::MAX];
+        for k in 1..10 {
+            let v = 1u64 << (7 * k);
+            values.extend([v - 1, v, v + 1, v | ((v - 1) >> 1)]);
+        }
+        for &v in &values {
+            let mut enc = Vec::new();
+            put(v, &mut enc);
+            for fill in [0x00u8, 0x7f, 0x80, 0xff] {
+                for pad in 0..10 {
+                    let mut b = enc.clone();
+                    b.resize(enc.len() + pad, fill);
+                    let mut p = 0;
+                    assert_eq!((get(&b, &mut p), p), (v, enc.len()), "{v} and {pad} bytes of {fill:#x}");
+                    same(&b, 0);
+                }
+            }
+            for cut in 0..enc.len() {
+                same(&enc[..cut], 0);
+            }
+        }
+        // overlong and unterminated
+        for n in 0..24 {
+            let mut b = vec![0x80u8; n];
+            same(&b, 0);
+            b.push(1);
+            same(&b, 0);
+            b.extend([0xff; 9]);
+            same(&b, 0);
+        }
+        // random bytes, read from every offset
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for round in 0..20_000u64 {
+            let len = (next() % 40) as usize;
+            // continuation bits set on 4, 8, 12 or 15 bytes in 16
+            let more = [4, 8, 12, 15][(round % 4) as usize];
+            let b: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next();
+                    (r as u8 & 0x7f) | if (r >> 8) % 16 < more { 0x80 } else { 0 }
+                })
+                .collect();
+            for at in 0..=len {
+                same(&b, at);
+            }
+        }
+        // round trip of a stream
+        let vals: Vec<u64> = (0..5000).map(|_| next() >> (next() % 64)).collect();
+        let mut b = Vec::new();
+        for &v in &vals {
+            put(v, &mut b);
+        }
+        let mut p = 0;
+        for &v in &vals {
+            assert_eq!(get(&b, &mut p), v);
+        }
+        assert_eq!(p, b.len());
     }
 }
