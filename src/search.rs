@@ -1686,6 +1686,13 @@ fn run(
         }
         if full_exact {
             score += 0.6;
+            // An exact multi-word full-name match where every query word is an exact name word (e.g.
+            // "Central Park", "Temple Bar", "Hyde Park") outranks `kind_town` entries that only match one
+            // word via their admin area ("Yamashita Park" in Naka/Central Ward, "Park C" in Central Huron) (#38).
+            let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
+            if nt >= 2 && (exact_name_mask & query_mask) == query_mask {
+                score += 0.7;
+            }
         }
         // exact city/district/locality match that is not already an exact display-name word (or appears repeatedly /
         // after a comma): "Hagener Straße, Hagen" beats "Hagener Straße" in Drolshagen, and "Hüttentalstraße,
@@ -1699,7 +1706,7 @@ fn run(
             // scaled down when only a distant county/state matches and kept below an exact full-name
             // landmark like "Central Park" or "Temple Bar")
             let near_town = (0..nt).any(|i| !cls[i] && (adm_near_exact & (1 << i) != 0));
-            score += if near_town { 1.85 } else { 1.1 };
+            score += if near_town { 1.4 } else { 1.1 };
         }
         score += match (e.kind, e.rank >> 4) {
             (0, 1) => 0.6,

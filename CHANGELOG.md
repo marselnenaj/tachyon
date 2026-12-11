@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.20 (2026-12-11)
+
+Fixed positionless street routing when `world.idx` matches generic street-kind words (`Mariahilfer Strasse`), ensured exact multi-word full-name landmarks (`Central Park`) outrank `kind_town` admin matches (`Yamashita Park`), and documented planet dump build RAM needs in `README.md` (`#38`). Zero accuracy or throughput regressions against `v0.1.19`, 100% compatible with existing `v3` shards. Thanks to @kamenxrider for the detailed benchmark and bug report.
+
+### Fixed
+- **Positionless street routing (`#38`, `src/world.rs`):** `World::named()` now skips generic thoroughfare kind words (`strasse`, `gasse`, `street`, `road`, `avenue`, `rue`, `via`, etc.) when non-kind words are present so a query like `Mariahilfer Strasse` does not route to unrelated countries matching `strasse` in `world.idx`. In addition, when `named()` / `world.idx` routing yields zero hits (`hits.is_empty() && guessed == 0`), `World::search_traced()` retries once via `World::guess()`. `Mariahilfer Strasse` and `Mariahilfer Straße` without a city or map position now return `Mariahilfer Straße` in Vienna at rank #1.
+- **Exact multi-word landmarks vs `kind_town` (`#38`, `src/search.rs`):** Added a `+0.70` bonus for `full_exact` multi-word entries where every query word matches an exact display-name word and calibrated `kind_town` (`near_town`) from `1.85` to `1.40`. Exact full-name landmarks like `Central Park` now clearly outrank parks that only match one word via their admin area (`Yamashita Park` in Yokohama's `Naka`/`Central` ward, `Burnaby Lake Regional Park` in `Central Valley`, `Park C` in `Central Huron`), while keeping `kind in town` queries (`Apotheke Mödling`, `96/110` AT and `97/110` DE) intact.
+- **Docs (`README.md`):** Documented peak RAM needs (~14 to 16 GB at `--threads 2` to `4`) for full planet dump builds alongside `--only` and prebuilt GHCR shards.
+- **Tests (`tests/roundtrip.rs`):** Added regression test covering both parts of `#38` (`93/93` tests passing).
+
+### Before vs after (`v0.1.19` vs `v0.1.20`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.19` | `v0.1.20` | Delta |
+| --- | ---: | ---: | ---: |
+| **DE forward (`de-view-8`)** | 11,140.7 req/s (p99 4.50 ms) | **11,175.0 req/s (p99 4.48 ms)** | **+0.3% RPS, -0.5% p99** |
+| **DE typo/half (`de-view-8`)** | 10,340.2 req/s (481 us/q CPU) | **10,379.6 req/s (472 us/q CPU)** | **+0.4% RPS, -1.8% CPU** |
+| **AT reverse (`at-reverse-8`)** | 13,532.5 req/s (p99 4.40 ms) | **13,762.8 req/s (p99 4.37 ms)** | **+1.7% RPS, -0.8% p99** |
+| **Planet 220 (`mixed-view-8`)** | 8,470.6 req/s (p99 7.47 ms) | **8,457.0 req/s (p99 7.26 ms)** | **-0.2% RPS, -0.4% CPU, -2.7% p99** |
+| **AT / DE view-8 + AT rev-8 accuracy** | 1,353 / 1,373 / 329 | **1,354 / 1,372 / 329** | **level (+1 AT, 0 regressions)** |
+
 ## 0.1.19 (2026-12-11)
 
 Fixed positionless multi-shard routing when running without `world.idx` and cross-shard `without_words` score inversion (`#37`). Zero accuracy or throughput regressions against `v0.1.18`, 100% compatible with existing `v3` shards. Thanks to @bator for the bug report.

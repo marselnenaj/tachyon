@@ -2286,3 +2286,146 @@ fn guess_without_world_shard_ranks_admin_and_native_shards_over_larger_shards() 
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn positionless_street_without_city_and_exact_landmark_beat_kind_town() {
+    // Issue #38:
+    // 1. "Mariahilfer Strasse" without a city or map position must not return empty when `world.idx`
+    //    contains unrelated places carrying "strasse" (e.g. xx/my/om/fr/it).
+    // 2. "Central Park" must rank exact full-name "Central Park" ahead of a `kind_town` park that
+    //    only matches "Central" via its admin area (e.g. "Yamashita Park" in "Central" ward).
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-issue38", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // World shard with incidental "strasse" POIs in unrelated countries and Central Park in US
+    let mut world = Builder::new("world", 0);
+    for (idx, cc) in ["fr", "it", "my", "om", "xx"].iter().enumerate() {
+        world.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "tourism".into(),
+            value: "attraction".into(),
+            names: vec![format!("Place Strasse {idx}")],
+            city: format!("Town{idx}"),
+            cc: (*cc).into(),
+            lon: 2.0 + idx as f64,
+            lat: 45.0,
+            importance: 0.4,
+            osm_type: b'N',
+            osm_id: 100 + idx as u64,
+            ..Default::default()
+        });
+    }
+    world.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "leisure".into(),
+        value: "park".into(),
+        names: vec!["Central Park".into()],
+        city: "New York".into(),
+        state: "New York".into(),
+        cc: "us".into(),
+        lon: -73.9654,
+        lat: 40.7829,
+        importance: 0.55,
+        osm_type: b'W',
+        osm_id: 427818536,
+        ..Default::default()
+    });
+    world.finish(&dir.join("world.idx"), "test").unwrap();
+
+    // Austrian shard holding Mariahilfer Straße
+    let mut at = Builder::new("at", text::country_langs("at"));
+    at.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        names: vec!["Mariahilfer Straße".into()],
+        postcode: "1070".into(),
+        city: "Wien".into(),
+        district: "Neubau".into(),
+        cc: "at".into(),
+        lon: 16.349,
+        lat: 48.198,
+        importance: 0.3,
+        osm_type: b'W',
+        osm_id: 10001,
+        ..Default::default()
+    });
+    at.finish(&dir.join("at.idx"), "test").unwrap();
+
+    // Unrelated foreign shards matching world.idx's "strasse" POIs
+    for (idx, cc) in ["fr", "it"].iter().enumerate() {
+        let mut f = Builder::new(cc, text::country_langs(cc));
+        f.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "tourism".into(),
+            value: "attraction".into(),
+            names: vec![format!("Place Strasse {idx}")],
+            city: format!("Town{idx}"),
+            cc: (*cc).into(),
+            lon: 2.0 + idx as f64,
+            lat: 45.0,
+            importance: 0.4,
+            osm_type: b'N',
+            osm_id: 100 + idx as u64,
+            ..Default::default()
+        });
+        f.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    // US shard with Central Park + JP shard with a higher-importance park in "Central" ward
+    let mut us = Builder::new("us", text::country_langs("us"));
+    us.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "leisure".into(),
+        value: "park".into(),
+        names: vec!["Central Park".into()],
+        city: "New York".into(),
+        state: "New York".into(),
+        cc: "us".into(),
+        lon: -73.9654,
+        lat: 40.7829,
+        importance: 0.55,
+        osm_type: b'W',
+        osm_id: 427818536,
+        ..Default::default()
+    });
+    us.finish(&dir.join("us.idx"), "test").unwrap();
+
+    let mut jp = Builder::new("jp", text::country_langs("jp"));
+    jp.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "leisure".into(),
+        value: "park".into(),
+        names: vec!["Yamashita Park".into()],
+        city: "Yokohama".into(),
+        district: "Central".into(),
+        cc: "jp".into(),
+        lon: 139.650,
+        lat: 35.443,
+        importance: 0.65,
+        osm_type: b'W',
+        osm_id: 999001,
+        ..Default::default()
+    });
+    jp.finish(&dir.join("jp.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    // 1. Mariahilfer Strasse without city or position must find Mariahilfer Straße in AT
+    for q in ["Mariahilfer Strasse", "Mariahilfer Straße"] {
+        let hits = w.search(&Query { q: q.into(), limit: 6, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "{q}: must not return empty");
+        let s = &w.shards[hits[0].shard as usize];
+        assert_eq!(s.meta.cc, "at", "{q}: expected at shard");
+        assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some("Mariahilfer Straße"));
+    }
+
+    // 2. Central Park must outrank Yamashita Park (which only matches "Central" via district)
+    let hits = w.search(&Query { q: "Central Park".into(), limit: 6, typos: true, ..Default::default() });
+    assert!(!hits.is_empty());
+    let s = &w.shards[hits[0].shard as usize];
+    let e = s.ent(hits[0].ent);
+    assert_eq!(s.str(e.name).as_deref(), Some("Central Park"));
+    assert_eq!(s.str(s.adm(e.adm).cc).as_deref(), Some("us"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

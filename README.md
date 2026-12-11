@@ -133,8 +133,9 @@ tachyon serve --data world --listen 127.0.0.1:8789
 ```
 
 On a 32-thread machine this builds the planet in about 7 minutes, with a peak of about 31 GB of memory: several
-countries are built at once. With fewer threads it uses less of both. The output is the same whatever the thread
-count or the input's framing.
+countries are built at once. With `--threads 2` to `4`, expect around 14 to 16 GB peak RAM for a full planet dump
+(use `--only` to build a subset of countries on smaller machines, or pull the prebuilt shards from GHCR above). The
+output is the same whatever the thread count or the input's framing.
 
 ### Build directly from a raw `.osm.pbf` extract
 

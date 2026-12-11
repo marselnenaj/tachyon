@@ -344,8 +344,20 @@ impl World {
         let Some(w) = self.world else { return out };
         let g = &self.shards[w];
         let dict = g.dict();
+        let qwords = search::words_of(&p.q, 0);
+        const ALL_LANGS: u32 = crate::text::DE
+            | crate::text::EN
+            | crate::text::FR
+            | crate::text::NL
+            | crate::text::ES
+            | crate::text::IT
+            | crate::text::PT;
+        let has_non_kind = qwords.iter().any(|w| !crate::text::is_street_kind(w, ALL_LANGS));
         let mut by_cc: Vec<(u32, u32, u32)> = Vec::new(); // (cc_str_id, word_mask, best_rank)
-        for (wi, word) in search::words_of(&p.q, 0).iter().enumerate().take(32) {
+        for (wi, word) in qwords.iter().enumerate().take(32) {
+            if has_non_kind && crate::text::is_street_kind(word, ALL_LANGS) {
+                continue;
+            }
             if let Some(t) = dict.find(word) {
                 for e in g.postings(t).take(24) {
                     let ent = g.ent(e);
@@ -409,6 +421,22 @@ impl World {
         }
         let (shards, guessed) = self.route(p, &world_ccs);
         let (hits, mut asked) = self.ask(p, &shards, guessed, world_hits);
+        if hits.is_empty() && guessed == 0 && self.shards.len() > 1 {
+            // If `named()` / `world.idx` routed only to shards that returned zero hits (e.g. a street name
+            // without a town where a common word matched unrelated countries), fall back to `guess()` (#38).
+            let retry: Vec<usize> = self.guess(p).into_iter().filter(|i| !asked.contains(i)).collect();
+            if !retry.is_empty() {
+                let (more, more_asked) = self.ask(p, &retry, retry.len(), None);
+                for i in more_asked {
+                    if !asked.contains(&i) {
+                        asked.push(i);
+                    }
+                }
+                if !more.is_empty() {
+                    return (more, asked);
+                }
+            }
+        }
         if hits.is_empty() && p.typos && self.shards.len() > 1 {
             let fallback = self.fallback_shards(p);
             let retry: Vec<usize> = fallback
