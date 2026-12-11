@@ -40,6 +40,17 @@ From the multi-frame file the planet took about 7 minutes and at most 31 GB of m
 (from the single-frame file it takes at least the 12 minutes one core needs to decompress it). `--only at,de,ch` builds a few countries from a larger dump,
 `--world` also writes `world.idx` with every country, state, city and town and the best known objects.
 
+### Extra languages and sidecar names (`--name-langs`, `--extra-names`)
+
+By default, `tachyon build` indexes the local `name`, `name:en`, `name:de`, `name:fr`, `name:it`, romanized `*-Latn`/`*_rm` tags, and standard alias tags (`alt_name`, `old_name`, `loc_name`, `short_name`, `official_name`, `int_name`, `reg_name`).
+
+- **`--name-langs <codes>`** (works with both `--dump` and `--pbf`): indexes additional `name:xx` translations into the searchable name index (e.g. `--name-langs es,sv` so queries for `Gerona` find `Girona` and `Helsingfors` finds `Helsinki`).
+- **`--extra-names <file.tsv>`** (works with both `--dump` and `--pbf`): loads a small TSV/CSV sidecar file mapping `(osm_type, osm_id)` to additional searchable names (3 columns `osm_type, osm_id, value` or 4 columns `osm_type, osm_id, field, value`; `#` comments and optional headers skipped; `osm_type` accepts `node`/`way`/`relation` or `N`/`W`/`R`):
+
+```sh
+tachyon build --dump photon-dump-latest.jsonl.zst --out shards --only es,fi --name-langs es,sv --extra-names extra.tsv
+```
+
 This is the same data a Photon server runs on, which makes it the fair source for comparing the two.
 
 ## OpenStreetMap from the raw extract

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.27 (2026-12-11)
+
+Added build-time sidecar name injection (`--extra-names`, `#42`), documented and polished multi-language name indexing (`--name-langs`, `#41`), and added an opt-in zero-overhead query debug mode (`&debug=1` on `/api` and `/structured`, plus `tachyon query --debug`, `#43`). Zero hot-path CPU or accuracy regressions against `v0.1.26`, 100% compatible with existing `v3` shards (no shard rebuild required unless using `--name-langs` or `--extra-names`). Thanks to @Alligattor and @KozinV for the clear real-world feedback.
+
+### Added
+- **Sidecar extra names at build time (`#42`, `src/dump.rs`, `src/osm.rs`, `src/main.rs`):** Added `--extra-names <file>` to `tachyon build` (works with both `--dump` and `--pbf`). Reads a TSV/CSV file mapping `(osm_type, osm_id)` to additional searchable names (3 columns `osm_type, osm_id, value` or 4 columns `osm_type, osm_id, field, value`, supporting `node`/`way`/`relation` or `N`/`W`/`R`, `#` comments, optional headers, quoted CSV fields, and semicolon-separated values), folds them into the index alongside `alt_name`/`old_name`, and reports matched/loaded counts at build end.
+- **Opt-in query diagnostics (`#43`, `src/search.rs`, `src/world.rs`, `src/serve.rs`, `src/main.rs`):** Added `&debug=1` (also `true`/`yes`) on `/api` and `/structured`, plus `--debug` on `tachyon query`. Computed cold only for the final `<= limit` hits (and bypassing the answer cache so normal cached responses stay untouched), adding `properties.debug` with `shard`, `score`, `importance`, overall `match` (`exact`/`prefix`/`typo`/`phonetic`/`class`/`partial`), `max_edit_distance`, `matched_fields` (`name`, `alt`, `name:en`/`de`/`fr`/`it`, `street`, `class`, `adm_near`, `adm_far`, `postcode`, `housenumber`), `postcode_match`, `housenumber_match`, and per-word breakdown (`word`, `field`, `match`, `edit_distance`, `matched`).
+
+### Improved
+- **Multi-language build indexing (`#41`, `src/main.rs`, `src/dump.rs`, `src/osm.rs`, `README.md`, `docs/pipeline.md`):** Documented the existing `--name-langs <codes>` build flag (e.g. `--name-langs es,sv` so `Gerona` finds `Girona` and `Helsingfors` finds `Helsinki`), normalized whitespace/casing and empty tokens in `--name-langs`, and matched language codes case-insensitively in both `--dump` and `--pbf` builds.
+- **Tests (`src/dump.rs`, `tests/roundtrip.rs`):** Added unit tests for `parse_extra_names` (TSV, CSV quotes, 3/4 columns, error handling) and end-to-end integration test `build_name_langs_extra_names_and_debug_explain` (`102/102` tests passing).
+
+### Verification (`v0.1.26` vs `v0.1.27`, release build)
+- **Sealed accuracy benchmarks:** `AT view-8` `1,358/1,437` (`+0.000`), `DE view-8` `1,372/1,463` (`+0.000`), `AT rev-8` `329/434` (`+0.000`) - zero regressions.
+- **Warm interleaved A/B throughput (`A -> B -> A -> B`, `--cache 0`):** `DE forward` `10,470.0 req/s` (`0.0%` CPU, `-0.3%` p99), `DE typo/half` `9,991.6 req/s` (`+0.6%` RPS, `-1.6%` p99), `AT reverse` `11,769.6 req/s` (`-0.1%` p99).
+
 ## 0.1.26 (2026-12-11)
 
 Fixed bilingual slash-name place ranking (`San Sebastian`, `Dingle`) and comma-separated country abbreviation qualifiers (`Cambridge, UK`, `Cambridge, USA`, `Dubai, UAE`) from `#38`, plus made the release workflow publish Linux binaries even if GitHub's macOS runner pool times out. Zero accuracy or throughput regressions against `v0.1.25` (100% compatible with existing `v3` shards, no rebuild needed). Thanks to @kamenxrider for the detailed follow-up retest on `#38`.

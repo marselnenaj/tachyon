@@ -2121,6 +2121,320 @@ fn run(
     (out, full, kind_full)
 }
 
+/// Per-query-word diagnostic match breakdown returned only in opt-in debug mode (`&debug=1` / `--debug`).
+#[derive(Debug, Clone)]
+pub struct WordDebug {
+    pub word: String,
+    pub field: &'static str,
+    pub match_type: &'static str,
+    pub edit_distance: Option<u8>,
+    pub matched: Option<String>,
+}
+
+/// Per-hit diagnostic explanation computed cold after search, solely for the final `<= limit` hits (#43).
+#[derive(Debug, Clone)]
+pub struct HitDebug {
+    pub shard: String,
+    pub score: f32,
+    pub importance: f32,
+    pub match_type: &'static str,
+    pub max_edit_distance: u8,
+    pub matched_fields: Vec<&'static str>,
+    pub postcode_match: Option<&'static str>,
+    pub housenumber_match: Option<&'static str>,
+    pub words: Vec<WordDebug>,
+}
+
+/// Cold diagnostic explainer for one returned hit. Never called on the normal serving path.
+pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
+    let q_str = if p.filter.as_ref().and_then(|f| f.country.as_deref()).is_none() {
+        text::strip_country_qualifier(&p.q).map_or(p.q.as_str(), |(stripped, _)| stripped)
+    } else {
+        p.q.as_str()
+    };
+    let all = words_of(q_str, s.meta.langs);
+    let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
+    let parsed = parse_of(q_str, s.meta.cc == "nl");
+    let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
+    let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, s.meta.langs);
+    let mut words: Vec<&str> = text_words.iter().take(MAX_WORDS).map(String::as_str).collect();
+    let mut after_comma_mask: u32 = 0;
+    if words.is_empty() {
+        words = all.iter().take(MAX_WORDS).map(String::as_str).collect();
+        nums.clear();
+        last_text = true;
+    } else if let Some(cw) = comma_word {
+        for i in cw..words.len().min(32) {
+            after_comma_mask |= 1 << i;
+        }
+    }
+    if s.meta.langs & text::DE != 0 && words.len() >= 3 {
+        strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
+    }
+
+    let e = s.ent(hit.ent);
+    let mut toks = [0u32; 96];
+    let n = e.tokens(&mut toks);
+    let (nn, nw) = (e.nn as usize, e.nw as usize);
+    let named = nn + e.nx as usize;
+    let dict = s.dict();
+    let mut buf = String::new();
+
+    // Collect candidate field words with priority: name < alt < street/extra < class < adm_near < adm_far
+    let mut field_words: Vec<(u8, &'static str, String)> = Vec::new();
+    for (j, &tid) in toks[..n].iter().enumerate() {
+        let (prio, field) = if j < nw {
+            (0, "name")
+        } else if j < named {
+            (1, "alt")
+        } else if e.kind == 2 && e.street != NONE {
+            (2, "street")
+        } else {
+            (4, "adm_near")
+        };
+        field_words.push((prio, field, dict.get(tid, &mut buf).to_string()));
+    }
+    s.class(e.class).words(|tid| {
+        field_words.push((3, "class", dict.get(tid, &mut buf).to_string()));
+    });
+    if e.adm != NONE {
+        let a = s.adm(e.adm);
+        a.near(|tid| field_words.push((4, "adm_near", dict.get(tid, &mut buf).to_string())));
+        a.far(|tid| field_words.push((5, "adm_far", dict.get(tid, &mut buf).to_string())));
+    }
+
+    let is_de = s.meta.langs & text::DE != 0;
+    struct WordCand<'a> {
+        rank: u8,
+        prio: u8,
+        field: &'static str,
+        match_type: &'static str,
+        edit_distance: Option<u8>,
+        matched: &'a str,
+    }
+    let match_one = |qw: &str, allow_prefix: bool| -> WordDebug {
+        let mut best: Option<WordCand<'_>> = None;
+        let qk = (is_de && qw.len() >= 4).then(|| text::koeln(qw));
+        let qtr = text::translit(qw);
+        for (prio, field, tw) in &field_words {
+            let cand = if tw == qw {
+                Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
+            } else if allow_prefix && tw.len() > qw.len() && tw.starts_with(qw) {
+                Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })
+            } else if let Some(d) = text::word_distance(qw, tw, 2) {
+                Some(WordCand {
+                    rank: 1 + d as u8,
+                    prio: *prio,
+                    field,
+                    match_type: "typo",
+                    edit_distance: Some(d as u8),
+                    matched: tw.as_str(),
+                })
+            } else if let Some(ref tr) = qtr {
+                if tw == tr {
+                    Some(WordCand { rank: 1, prio: *prio, field, match_type: "phonetic", edit_distance: Some(0), matched: tw.as_str() })
+                } else {
+                    None
+                }
+            } else if let Some(ref k) = qk {
+                if tw.len() >= 4 && text::koeln(tw) == *k {
+                    let d = text::word_distance(qw, tw, 3).map(|x| x as u8);
+                    Some(WordCand { rank: 4, prio: *prio, field, match_type: "phonetic", edit_distance: d, matched: tw.as_str() })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(c) = cand {
+                if best.as_ref().is_none_or(|b| (c.rank, c.prio) < (b.rank, b.prio)) {
+                    best = Some(c);
+                }
+            }
+        }
+        match best {
+            Some(c) => WordDebug {
+                word: qw.to_string(),
+                field: c.field,
+                match_type: c.match_type,
+                edit_distance: c.edit_distance,
+                matched: Some(c.matched.to_string()),
+            },
+            None => WordDebug {
+                word: qw.to_string(),
+                field: "none",
+                match_type: "none",
+                edit_distance: None,
+                matched: None,
+            },
+        }
+    };
+
+    let mut word_dbg: Vec<WordDebug> = Vec::with_capacity(words.len());
+    for (i, &qw) in words.iter().enumerate() {
+        let allow_prefix = last_text && i + 1 == words.len();
+        let d = match_one(qw, allow_prefix);
+        if d.field == "none" {
+            if let Some((stem, suf)) = text::split_suffix(qw, s.meta.langs) {
+                let ds = match_one(stem, false);
+                if ds.field != "none" {
+                    word_dbg.push(ds);
+                    word_dbg.push(match_one(suf, allow_prefix));
+                    continue;
+                }
+            }
+        }
+        word_dbg.push(d);
+    }
+
+    let mut matched_fields: Vec<&'static str> = Vec::new();
+    let mut push_field = |f: &'static str| {
+        if !matched_fields.contains(&f) {
+            matched_fields.push(f);
+        }
+    };
+    let mut any_alt = false;
+    let mut max_ed: u8 = 0;
+    for wd in &word_dbg {
+        if wd.field != "none" {
+            push_field(wd.field);
+            if wd.field == "alt" {
+                any_alt = true;
+            }
+        }
+        if let Some(d) = wd.edit_distance {
+            max_ed = max_ed.max(d);
+        }
+    }
+    if any_alt {
+        let strs = s.strs();
+        let mut lbuf = String::new();
+        let mut check_lang = |sid: u32, label: &'static str| {
+            if sid == NONE {
+                return;
+            }
+            let lw = text::words(strs.get(sid, &mut lbuf), s.meta.langs);
+            if word_dbg
+                .iter()
+                .any(|w| w.field == "alt" && w.matched.as_deref().is_some_and(|m| lw.iter().any(|x| x == m)))
+            {
+                push_field(label);
+            }
+        };
+        check_lang(e.name_en, "name:en");
+        if let Some(sid) = s.lang_name(hit.ent, "de") {
+            check_lang(sid, "name:de");
+        }
+        if let Some(sid) = s.lang_name(hit.ent, "fr") {
+            check_lang(sid, "name:fr");
+        }
+        if let Some(sid) = s.lang_name(hit.ent, "it") {
+            check_lang(sid, "name:it");
+        }
+    }
+
+    let postcode = if e.postcode != NONE {
+        norm_num(s.strs().get(e.postcode, &mut buf))
+    } else {
+        String::new()
+    };
+    let hnr = if e.hnr != NONE {
+        norm_num(s.strs().get(e.hnr, &mut buf))
+    } else {
+        String::new()
+    };
+    let mut postcode_match: Option<&'static str> = None;
+    let mut housenumber_match: Option<&'static str> = if hit.num != NONE { Some("exact") } else { None };
+    let mut unmatched_num = false;
+    for (k, (q, digits)) in nums.iter().enumerate() {
+        let digits = *digits;
+        let typing = !last_text && k + 1 == nums.len();
+        if digits == 0 {
+            if !postcode.is_empty() {
+                let tail = if q.len() == 6 && q.as_bytes()[..4].iter().all(u8::is_ascii_digit) { 2 } else { 3 };
+                if postcode == q.as_str() {
+                    postcode_match = Some("exact");
+                } else if postcode.len() > tail
+                    && q.len() > tail
+                    && postcode.get(..postcode.len() - tail).is_some_and(|d| Some(d) == q.get(..q.len() - tail))
+                {
+                    postcode_match = Some("prefix");
+                } else if postcode_match.is_none() {
+                    postcode_match = Some("mismatch");
+                }
+            }
+            continue;
+        }
+        if !postcode.is_empty() && postcode == q.as_str() {
+            postcode_match = Some("exact");
+            continue;
+        }
+        if !hnr.is_empty() && hnr == q.as_str() {
+            housenumber_match = Some("exact");
+            continue;
+        }
+        if hit.num != NONE {
+            if let Some((hn_text, _, _)) = s.num(&e, hit.num) {
+                if norm_num(&hn_text) == q.as_str() {
+                    housenumber_match = Some("exact");
+                    continue;
+                }
+            }
+        }
+        if !postcode.is_empty() && digits >= 3 {
+            if typing && postcode.starts_with(q.as_str()) {
+                postcode_match = Some("prefix");
+                continue;
+            }
+            if digits == 4 && postcode.len() == 5 && postcode.as_bytes()[0] == b'0' && &postcode[1..] == q.as_str() {
+                postcode_match = Some("leading_zero");
+                continue;
+            }
+            if postcode.len() == q.len() {
+                if postcode_match.is_none() {
+                    postcode_match = Some("mismatch");
+                }
+                continue;
+            }
+        }
+        unmatched_num = true;
+    }
+    if matches!(postcode_match, Some("exact" | "prefix" | "leading_zero")) {
+        push_field("postcode");
+    }
+    if housenumber_match == Some("exact") {
+        push_field("housenumber");
+    } else if unmatched_num && housenumber_match.is_none() {
+        housenumber_match = Some("missing");
+    }
+
+    let match_type = if word_dbg.iter().any(|w| w.match_type == "none") {
+        "partial"
+    } else if word_dbg.iter().any(|w| w.match_type == "typo") {
+        "typo"
+    } else if word_dbg.iter().any(|w| w.match_type == "phonetic") {
+        "phonetic"
+    } else if word_dbg.iter().any(|w| w.match_type == "prefix") {
+        "prefix"
+    } else if !word_dbg.is_empty() && word_dbg.iter().all(|w| w.field == "class") {
+        "class"
+    } else {
+        "exact"
+    };
+
+    HitDebug {
+        shard: s.meta.cc.clone(),
+        score: hit.score,
+        importance: e.imp as f32 / 255.0,
+        match_type,
+        max_edit_distance: max_ed,
+        matched_fields,
+        postcode_match,
+        housenumber_match,
+        words: word_dbg,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

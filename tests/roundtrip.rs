@@ -3188,3 +3188,91 @@ fn bilingual_slash_places_and_country_abbreviation_qualifiers() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_name_langs_extra_names_and_debug_explain() {
+    let dir = std::env::temp_dir().join(format!("tachyon-langs-extra-debug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dump_path = dir.join("dump.jsonl");
+    let extra_path = dir.join("extra.tsv");
+    let out_dir = dir.join("shards");
+
+    let dump = concat!(
+        r#"{"type":"NominatimDumpFile","content":{"data_timestamp":"2026-12-11"}}"#, "\n",
+        r#"{"type":"CountryInfo","content":[{"country_code":"es","name":{"name":"España","name:en":"Spain","name:es":"España"}},{"country_code":"fi","name":{"name":"Suomi","name:en":"Finland","name:sv":"Finland"}}]}"#, "\n",
+        r#"{"type":"Place","content":[{"object_type":"R","object_id":340850,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.6,"name":{"name":"Girona","name:es":"Gerona","name:en":"Girona"},"address":{"state":"Catalunya"},"country_code":"es","centroid":[2.8214,41.9794]}]}"#, "\n",
+        r#"{"type":"Place","content":[{"object_type":"R","object_id":34914,"osm_key":"place","osm_value":"city","address_type":"city","importance":0.8,"name":{"name":"Helsinki","name:sv":"Helsingfors","name:en":"Helsinki"},"address":{"state":"Uusimaa"},"country_code":"fi","centroid":[24.9384,60.1699]}]}"#, "\n",
+        r#"{"type":"Place","content":[{"object_type":"W","object_id":555,"osm_key":"highway","osm_value":"residential","address_type":"street","importance":0.3,"name":{"name":"Carrer Major"},"address":{"city":"Girona","state":"Catalunya"},"postcode":"17001","country_code":"es","centroid":[2.825,41.985]}]}"#, "\n",
+        r#"{"type":"Place","content":[{"object_type":"N","object_id":556,"osm_key":"place","osm_value":"house","address_type":"house","housenumber":"12","address":{"street":"Carrer Major","city":"Girona","state":"Catalunya"},"postcode":"17001","country_code":"es","centroid":[2.8251,41.9851]}]}"#, "\n",
+    );
+    std::fs::write(&dump_path, dump).unwrap();
+    std::fs::write(
+        &extra_path,
+        "# osm_type\tosm_id\tfield\tvalue\nrelation\t340850\talt_name\tGerunda\nrelation\t99999999\talt_name\tNonexistent\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tachyon");
+    let status = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--dump",
+            dump_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--name-langs",
+            "ES, sv",
+            "--extra-names",
+            extra_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let w = World::open(&out_dir).unwrap();
+
+    // #41: --name-langs es,sv indexes Gerona and Helsingfors
+    let q_gerona = Query { q: "Gerona".into(), limit: 2, typos: true, ..Default::default() };
+    let hits = w.search(&q_gerona);
+    assert_eq!(w.shards[hits[0].shard as usize].ent(hits[0].ent).osm_id, 340850);
+
+    let hits_hel = w.search(&Query { q: "Helsingfors".into(), limit: 2, typos: true, ..Default::default() });
+    assert_eq!(w.shards[hits_hel[0].shard as usize].ent(hits_hel[0].ent).osm_id, 34914);
+
+    // #42: --extra-names injects Gerunda on relation 340850
+    let q_extra = Query { q: "Gerunda".into(), limit: 2, typos: true, ..Default::default() };
+    let hits_extra = w.search(&q_extra);
+    assert_eq!(w.shards[hits_extra[0].shard as usize].ent(hits_extra[0].ent).osm_id, 340850);
+
+    // #43: normal photon_json has no `debug` property; photon_json_debug adds structured match breakdown
+    let normal_v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+    assert!(normal_v["features"][0]["properties"].get("debug").is_none());
+
+    let dbg_v: serde_json::Value = serde_json::from_str(&w.photon_json_debug(&hits, "en", &q_gerona)).unwrap();
+    let dbg = &dbg_v["features"][0]["properties"]["debug"];
+    assert_eq!(dbg["shard"], "es");
+    assert_eq!(dbg["match"], "exact");
+    assert_eq!(dbg["max_edit_distance"], 0);
+    assert_eq!(dbg["words"][0]["field"], "alt");
+    assert_eq!(dbg["words"][0]["match"], "exact");
+
+    // #43: typo query reports edit_distance = 1 and match = "typo"
+    let q_typo = Query { q: "Helsinkx".into(), limit: 2, typos: true, ..Default::default() };
+    let hits_typo = w.search(&q_typo);
+    assert!(!hits_typo.is_empty());
+    let dbg_t: serde_json::Value = serde_json::from_str(&w.photon_json_debug(&hits_typo, "en", &q_typo)).unwrap();
+    assert_eq!(dbg_t["features"][0]["properties"]["debug"]["match"], "typo");
+    assert_eq!(dbg_t["features"][0]["properties"]["debug"]["max_edit_distance"], 1);
+    assert_eq!(dbg_t["features"][0]["properties"]["debug"]["words"][0]["field"], "name");
+    assert_eq!(dbg_t["features"][0]["properties"]["debug"]["words"][0]["edit_distance"], 1);
+
+    // #43: full address reports postcode_match and housenumber_match
+    let q_addr = Query { q: "Carrer Major 12, 17001 Girona".into(), limit: 2, typos: true, ..Default::default() };
+    let hits_addr = w.search(&q_addr);
+    let dbg_a: serde_json::Value = serde_json::from_str(&w.photon_json_debug(&hits_addr, "en", &q_addr)).unwrap();
+    assert_eq!(dbg_a["features"][0]["properties"]["debug"]["postcode_match"], "exact");
+    assert_eq!(dbg_a["features"][0]["properties"]["debug"]["housenumber_match"], "exact");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

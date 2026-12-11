@@ -172,7 +172,7 @@ Point any existing Photon client at Tachyon without changing request or response
 
 | Endpoint | Key parameters | What it returns |
 | --- | --- | --- |
-| `GET /api` | `q`, `lat`, `lon`, `zoom`, `limit`, `lang` (`en`, `de`, `fr`, `it`), `bbox`, `osm_tag`, `layer`, `session` | Photon GeoJSON (`Accept-Encoding: gzip` cuts wire size by ~75 %). `X-Shards` lists queried shards. |
+| `GET /api` | `q`, `lat`, `lon`, `zoom`, `limit`, `lang` (`en`, `de`, `fr`, `it`), `bbox`, `osm_tag`, `layer`, `session`, `debug=1` | Photon GeoJSON (`Accept-Encoding: gzip` cuts wire size by ~75 %). `X-Shards` lists queried shards; `debug=1` adds per-hit match and score diagnostics. |
 | `GET /reverse` | `lon`, `lat`, `limit`, `radius` (km, default `1.0`, clamped `0.01`-`5.0`), `lang`, `osm_tag`, `layer` (including `layer=address` for house numbers only, default `limit=50`, max `500`) | Nearest house, POI, street or place in Photon GeoJSON. |
 | `GET /structured` | `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `countrycode` | Structured address lookup in Photon GeoJSON. |
 | `GET /status` | none | Service status and newest shard `import_date`. |
@@ -197,9 +197,9 @@ Point any existing Photon client at Tachyon without changing request or response
 
 | Command | Purpose |
 | --- | --- |
-| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--register-at`. |
+| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--register-at`, `--name-langs <codes>`, and `--extra-names <file>`. |
 | `tachyon serve` | Run the HTTP server with automatic 30-second hot-swap detection on `--data`. |
-| `tachyon query` | Run one forward query from the terminal (`--data`, `--at lon,lat`, `--zoom`, `--limit`, `--json`). |
+| `tachyon query` | Run one forward query from the terminal (`--data`, `--at lon,lat`, `--zoom`, `--limit`, `--json`, `--debug`). |
 | `tachyon reverse` | Run one reverse lookup from the terminal (`--data`, `--at lon,lat`). |
 | `tachyon info` | Print shard counts, data dates, disk sizes and (`--sections`) per-section breakdown. |
 | `tachyon check` | Run a tab-separated expectation file against local shards (`--expect <file>`). |

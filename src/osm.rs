@@ -684,7 +684,9 @@ fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &
         names.push(name.to_string());
         for (k, v) in tags {
             let other = matches!(*k, "alt_name" | "old_name" | "loc_name" | "short_name" | "official_name" | "int_name" | "name:en")
-                || k.strip_prefix("name:").is_some_and(|l| l.ends_with("-Latn") || l.ends_with("_rm") || langs.iter().any(|x| x == l));
+                || k.strip_prefix("name:").is_some_and(|l| {
+                    l.ends_with("-Latn") || l.ends_with("_rm") || langs.iter().any(|x| x.eq_ignore_ascii_case(l))
+                });
             if other {
                 for v in v.split(';').map(str::trim) {
                     if !v.is_empty() && names.len() < 12 && !names.iter().any(|n| n == v) {
@@ -694,6 +696,7 @@ fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &
             }
         }
     }
+    crate::dump::apply_extra_names(osm_type, id, &mut names);
     let f = areas.locate(x, y);
     let locality = match tag(tags, "addr:neighbourhood") {
         "" => tag(tags, "addr:quarter"),

@@ -5,12 +5,137 @@
 use crate::build::{Kind, Place};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 /// Languages whose `name:xx` is indexed besides the local name and the English one.
 pub static NAME_LANGS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Extra names keyed by `(osm_type, osm_id)` loaded from `--extra-names <file>`.
+pub type ExtraNamesMap = HashMap<(u8, u64), Vec<String>>;
+
+/// Extra names keyed by `(osm_type, osm_id)` loaded from `--extra-names <file>`.
+pub static EXTRA_NAMES: OnceLock<ExtraNamesMap> = OnceLock::new();
+static EXTRA_NAMES_APPLIED: AtomicU64 = AtomicU64::new(0);
+
+/// How many objects received extra names from `EXTRA_NAMES` during this build.
+pub fn extra_names_applied() -> u64 {
+    EXTRA_NAMES_APPLIED.load(Ordering::Relaxed)
+}
+
+/// Appends any configured `--extra-names` entries for `(osm_type, osm_id)` into `names` (deduplicated).
+pub fn apply_extra_names(osm_type: u8, osm_id: u64, names: &mut Vec<String>) {
+    let Some(extra) = EXTRA_NAMES.get() else { return };
+    if let Some(vals) = extra.get(&(osm_type, osm_id)) {
+        EXTRA_NAMES_APPLIED.fetch_add(1, Ordering::Relaxed);
+        for v in vals {
+            if !names.iter().any(|n| n == v) && names.len() < 16 {
+                names.push(v.clone());
+            }
+        }
+    }
+}
+
+/// Loads a sidecar TSV/CSV file mapping `(osm_type, osm_id)` to extra searchable names (`--extra-names`).
+///
+/// Accepts 3 columns (`osm_type`, `osm_id`, `value`) or 4 columns (`osm_type`, `osm_id`, `field`, `value`).
+/// Blank lines, `#` comments, and an optional header row are skipped. `osm_type` may be `N`/`W`/`R` or
+/// `node`/`way`/`relation` (case-insensitive). Returns `(map, total_name_rows)`.
+pub fn load_extra_names(path: &Path) -> std::io::Result<(ExtraNamesMap, usize)> {
+    let raw = std::fs::read_to_string(path)?;
+    parse_extra_names(&raw).map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+}
+
+pub fn parse_extra_names(raw: &str) -> Result<(ExtraNamesMap, usize), String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut map: HashMap<(u8, u64), Vec<String>> = HashMap::new();
+    let mut rows = 0usize;
+    let mut delim: Option<char> = None;
+    let mut saw_data = false;
+
+    for (idx, line) in raw.lines().enumerate() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let d = *delim.get_or_insert_with(|| {
+            if line.contains('\t') {
+                '\t'
+            } else if line.contains(',') {
+                ','
+            } else if line.contains(';') {
+                ';'
+            } else {
+                '\t'
+            }
+        });
+        let cols = split_delimited_line(line, d);
+        if cols.len() < 3 || cols.len() > 4 {
+            return Err(format!("line {}: expected 3 or 4 columns (osm_type, osm_id, [field,] value), got {}", idx + 1, cols.len()));
+        }
+        let c0 = cols[0].trim();
+        if !saw_data && (c0.eq_ignore_ascii_case("osm_type") || c0.eq_ignore_ascii_case("type")) {
+            saw_data = true;
+            continue;
+        }
+        saw_data = true;
+        let ot = match c0.to_ascii_lowercase().as_str() {
+            "n" | "node" => b'N',
+            "w" | "way" => b'W',
+            "r" | "relation" => b'R',
+            _ => return Err(format!("line {}: unknown osm_type {:?} (expected node/way/relation or N/W/R)", idx + 1, c0)),
+        };
+        let oid: u64 = cols[1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("line {}: invalid osm_id {:?}", idx + 1, cols[1].trim()))?;
+        if oid == 0 {
+            return Err(format!("line {}: osm_id must be positive", idx + 1));
+        }
+        let val_raw = if cols.len() == 4 { cols[3].trim() } else { cols[2].trim() };
+        let entry = map.entry((ot, oid)).or_default();
+        for part in val_raw.split(';') {
+            let v = part.trim();
+            if !v.is_empty() && !entry.iter().any(|x| x == v) {
+                entry.push(v.to_string());
+                rows += 1;
+            }
+        }
+    }
+    Ok((map, rows))
+}
+
+fn split_delimited_line(line: &str, d: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == d {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
 
 #[allow(clippy::large_enum_variant)] // 99.9999% of events are Place; boxing would add ~100M allocs per planet build
 pub enum Event {
@@ -119,7 +244,10 @@ fn name_slot(k: &str) -> u8 {
         "alt_name" | "old_name" | "loc_name" | "short_name" | "official_name" | "int_name" | "reg_name" => NAME_OTHER,
         _ => {
             if let Some(l) = k.strip_prefix("name:") {
-                if l.ends_with("-Latn") || l.ends_with("_rm") || NAME_LANGS.get().is_some_and(|v| v.iter().any(|x| x == l)) {
+                if l.ends_with("-Latn")
+                    || l.ends_with("_rm")
+                    || NAME_LANGS.get().is_some_and(|v| v.iter().any(|x| x.eq_ignore_ascii_case(l)))
+                {
                     return NAME_OTHER;
                 }
             }
@@ -455,6 +583,9 @@ fn place(mut p: RawPlace) -> Option<Place> {
             }
         }
     }
+    let osm_type = p.object_type.as_deref().and_then(|t| t.bytes().next()).unwrap_or(b'N');
+    let osm_id = p.object_id.unwrap_or(0);
+    apply_extra_names(osm_type, osm_id, &mut names);
     let atype = p.address_type.unwrap_or_default();
     let mut street = p.address.take(STREET);
     let housenumber_set = p.housenumber.as_deref().is_some_and(|h| !h.is_empty());
@@ -615,7 +746,8 @@ fn parse_line(line: &[u8], out: &mut Vec<Event>) -> bool {
             let mut names = BTreeMap::new();
             for (k, n) in c["name"].as_object().into_iter().flatten() {
                 let lang = k.strip_prefix("name:").unwrap_or(k);
-                let wanted = matches!(lang, "name" | "en" | "de" | "fr") || NAME_LANGS.get().is_some_and(|v| v.iter().any(|x| x == lang));
+                let wanted = matches!(lang, "name" | "en" | "de" | "fr")
+                    || NAME_LANGS.get().is_some_and(|v| v.iter().any(|x| x.eq_ignore_ascii_case(lang)));
                 if let (true, Some(n)) = (wanted, n.as_str()) {
                     names.insert(lang.to_string(), n.to_string());
                 }
@@ -931,4 +1063,28 @@ fn run<T: Send>(
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_extra_names_tsv_and_csv() {
+        let tsv = "\u{feff}# comment line\nosm_type\tosm_id\tfield\tvalue\nrelation\t340850\talt_name\tGerona;Girona Old\nR\t340850\tname\tGerona\nway\t42\told_name\tAlte Gasse\nN\t7\tCustom Node\n";
+        let (map, rows) = parse_extra_names(tsv).unwrap();
+        assert_eq!(rows, 4);
+        assert_eq!(map.get(&(b'R', 340850)).unwrap(), &vec!["Gerona".to_string(), "Girona Old".to_string()]);
+        assert_eq!(map.get(&(b'W', 42)).unwrap(), &vec!["Alte Gasse".to_string()]);
+        assert_eq!(map.get(&(b'N', 7)).unwrap(), &vec!["Custom Node".to_string()]);
+
+        let csv = "osm_type,osm_id,value\nrelation,99,\"Name, With Comma\"\n";
+        let (map2, rows2) = parse_extra_names(csv).unwrap();
+        assert_eq!(rows2, 1);
+        assert_eq!(map2.get(&(b'R', 99)).unwrap(), &vec!["Name, With Comma".to_string()]);
+
+        assert!(parse_extra_names("bogus\t1\tName\n").is_err());
+        assert!(parse_extra_names("relation\t0\tName\n").is_err());
+        assert!(parse_extra_names("relation\t1\n").is_err());
+    }
 }

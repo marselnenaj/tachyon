@@ -2,12 +2,12 @@
 //!
 //!   tachyon build --dump <photon dump .jsonl or .jsonl.zst, or - for stdin> --out <dir> [--only at,de] [--world]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
-//!                 [--register-at <dir>] [--name-langs de,fr] [--threads 4] [--stamp <text>]
+//!                 [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--threads 4] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
 //!                 [--txt-separator tab] [--txt-mapping map.json] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
 //!                 [--warm at,de | --no-warm] [--queue-ms 250] [--answer-cache-mb 0]
-//!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--repeat 5] <words...>
+//!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--repeat 5] <words...>
 //!   tachyon reverse --data <dir or shard> --at lon,lat
 //!   tachyon check --data <dir or shard> --expect <file>   exit 1 unless every line's first answer is as expected
 //!   tachyon load  --at host:port --paths <file> --clients 8 --seconds 10   a load generator for the benchmark
@@ -293,7 +293,25 @@ fn build(args: &[String]) {
     let register_at = arg(args, "--register-at");
     let stamp = arg(args, "--stamp").unwrap_or_default();
     if let Some(l) = arg(args, "--name-langs") {
-        let _ = dump::NAME_LANGS.set(l.split(',').map(|x| x.trim().to_string()).collect());
+        let langs: Vec<String> = l.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect();
+        let _ = dump::NAME_LANGS.set(langs);
+    }
+    let mut extra_loaded: Option<(usize, usize)> = None;
+    if let Some(path) = arg(args, "--extra-names") {
+        match dump::load_extra_names(Path::new(&path)) {
+            Ok((map, rows)) => {
+                let objs = map.len();
+                let _ = dump::EXTRA_NAMES.set(map);
+                extra_loaded = Some((objs, rows));
+            }
+            Err(e) => {
+                eprintln!("--extra-names {path}: {e}");
+                std::process::exit(1)
+            }
+        }
+    } else if flag(args, "--extra-names") {
+        eprintln!("--extra-names needs a file path");
+        std::process::exit(2)
     }
     let threads: usize = arg(args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
     if let Some(pbf) = arg(args, "--pbf") {
@@ -330,6 +348,9 @@ fn build(args: &[String]) {
         );
         finish(b, &out, &stamp);
         prune_stale_parts(&out);
+        if let Some((objs, rows)) = extra_loaded {
+            eprintln!("extra names: {} objects matched ({rows} names for {objs} objects loaded)", dump::extra_names_applied());
+        }
         return;
     }
     if let Some(table) = arg(args, "--txt") {
@@ -403,6 +424,9 @@ fn build(args: &[String]) {
         }
         finish(b, &out, &stamp);
         prune_stale_parts(&out);
+        if let Some((objs, rows)) = extra_loaded {
+            eprintln!("extra names: {} objects matched ({rows} names for {objs} objects loaded)", dump::extra_names_applied());
+        }
         return;
     }
     // the dump: stdin, plain text, zstd, or zstd of many frames (pzstd), which the reading threads decompress
@@ -583,6 +607,9 @@ fn build(args: &[String]) {
         finish(w, &out, &stamp);
     }
     prune_stale_parts(&out);
+    if let Some((objs, rows)) = extra_loaded {
+        eprintln!("extra names: {} objects matched ({rows} names for {objs} objects loaded)", dump::extra_names_applied());
+    }
     eprintln!("{lines} lines, {bad} unreadable, {seen} objects, {:.1} s", t.elapsed().as_secs_f64());
 }
 
@@ -737,7 +764,7 @@ fn main() {
                     i += 2;
                     continue;
                 }
-                if args[i] != "--json" {
+                if !matches!(args[i].as_str(), "--json" | "--debug") {
                     q.push(args[i].clone());
                 }
                 i += 1;
@@ -760,11 +787,34 @@ fn main() {
                 hits = w.search(&p);
                 took = took.min(t.elapsed());
             }
+            let debug = flag(&args, "--debug");
             if flag(&args, "--json") {
-                println!("{}", w.photon_json(&hits, &lang));
+                println!("{}", if debug { w.photon_json_debug(&hits, &lang, &p) } else { w.photon_json(&hits, &lang) });
             } else {
                 for h in &hits {
-                    println!("{:6.2}  {}", h.score, line(&w, h));
+                    if debug {
+                        let d = search::explain_hit(&w.shards[h.shard as usize], &p, h);
+                        let wsum: Vec<String> = d
+                            .words
+                            .iter()
+                            .map(|w| match w.edit_distance {
+                                Some(ed) => format!("{}->{}:{}({})", w.word, w.field, w.match_type, ed),
+                                None => format!("{}->{}:{}", w.word, w.field, w.match_type),
+                            })
+                            .collect();
+                        println!(
+                            "{:6.2}  {}  [shard={} match={} imp={:.2} fields={} words={}]",
+                            h.score,
+                            line(&w, h),
+                            d.shard,
+                            d.match_type,
+                            d.importance,
+                            d.matched_fields.join("+"),
+                            wsum.join(",")
+                        );
+                    } else {
+                        println!("{:6.2}  {}", h.score, line(&w, h));
+                    }
                 }
             }
             eprintln!("{} µs", took.as_micros());

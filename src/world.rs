@@ -1141,6 +1141,15 @@ impl World {
     /// Photon's answer: a GeoJSON FeatureCollection with Photon's properties. Written straight into one string
     /// in fixed alphabetical key order (zero per-property heap allocations, byte-identical to `photon_json_tree`).
     pub fn photon_json(&self, hits: &[Hit], lang: &str) -> String {
+        self.photon_json_inner(hits, lang, None)
+    }
+
+    /// Like `photon_json`, plus a `debug` diagnostic object inside each feature's `properties` (`&debug=1`, #43).
+    pub fn photon_json_debug(&self, hits: &[Hit], lang: &str, p: &Query) -> String {
+        self.photon_json_inner(hits, lang, Some(p))
+    }
+
+    fn photon_json_inner(&self, hits: &[Hit], lang: &str, debug_q: Option<&Query>) -> String {
         let mut out = String::with_capacity(256 + hits.len() * 400);
         out.push_str("{\"features\":[");
         let mut buf = String::with_capacity(64);
@@ -1292,6 +1301,53 @@ impl World {
                 put_str(&mut out, &mut first, "type", "house");
             } else {
                 put_str(&mut out, &mut first, "type", ATYPE[ent_atype(&e)]);
+            }
+            if let Some(q) = debug_q {
+                let d = search::explain_hit(s, q, h);
+                if !first {
+                    out.push(',');
+                }
+                out.push_str("\"debug\":{\"shard\":");
+                push_str_json(&mut out, &d.shard);
+                let _ = write!(&mut out, ",\"score\":{:.3},\"importance\":{:.3},\"match\":", d.score, d.importance);
+                push_str_json(&mut out, d.match_type);
+                let _ = write!(&mut out, ",\"max_edit_distance\":{},\"matched_fields\":[", d.max_edit_distance);
+                for (fi, f) in d.matched_fields.iter().enumerate() {
+                    if fi > 0 {
+                        out.push(',');
+                    }
+                    push_str_json(&mut out, f);
+                }
+                out.push(']');
+                if let Some(pm) = d.postcode_match {
+                    out.push_str(",\"postcode_match\":");
+                    push_str_json(&mut out, pm);
+                }
+                if let Some(hm) = d.housenumber_match {
+                    out.push_str(",\"housenumber_match\":");
+                    push_str_json(&mut out, hm);
+                }
+                out.push_str(",\"words\":[");
+                for (wi, w) in d.words.iter().enumerate() {
+                    if wi > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"word\":");
+                    push_str_json(&mut out, &w.word);
+                    out.push_str(",\"field\":");
+                    push_str_json(&mut out, w.field);
+                    out.push_str(",\"match\":");
+                    push_str_json(&mut out, w.match_type);
+                    if let Some(ed) = w.edit_distance {
+                        let _ = write!(&mut out, ",\"edit_distance\":{ed}");
+                    }
+                    if let Some(ref m) = w.matched {
+                        out.push_str(",\"matched\":");
+                        push_str_json(&mut out, m);
+                    }
+                    out.push('}');
+                }
+                out.push_str("]}");
             }
 
             out.push_str("},\"type\":\"Feature\"}");

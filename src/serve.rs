@@ -454,31 +454,36 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
             let p = Query { q, lon: f("lon"), lat: f("lat"), limit: ask, bbox, typos: true, zoom, filter: active_filter.clone() };
             let lang = get("lang").unwrap_or("").to_string();
+            let debug = matches!(get("debug"), Some("1" | "true" | "yes"));
             stage::add(Stage::Parse, t_parse);
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
             let t = Instant::now();
-            // the answer cache: canonical known parameters only, length-prefixed (collision-free)
-            let key = if w.answers.enabled() { cache_key(path, &ps) } else { String::new() };
-            let ticket = match w.answers.get(&key) {
-                crate::memo::Lookup::Hit(a) if a.1 != "\u{0}" => {
-                    let us = t.elapsed().as_micros() as u64;
-                    st.answered.fetch_add(1, Relaxed);
-                    st.cached.fetch_add(1, Relaxed);
-                    if a.0.starts_with("{\"features\":[]") {
-                        st.empty.fetch_add(1, Relaxed);
+            // the answer cache: canonical known parameters only, length-prefixed (collision-free); bypass for debug=1
+            let key = if !debug && w.answers.enabled() { cache_key(path, &ps) } else { String::new() };
+            let ticket = if debug {
+                None
+            } else {
+                match w.answers.get(&key) {
+                    crate::memo::Lookup::Hit(a) if a.1 != "\u{0}" => {
+                        let us = t.elapsed().as_micros() as u64;
+                        st.answered.fetch_add(1, Relaxed);
+                        st.cached.fetch_add(1, Relaxed);
+                        if a.0.starts_with("{\"features\":[]") {
+                            st.empty.fetch_add(1, Relaxed);
+                        }
+                        st.micros.fetch_add(us, Relaxed);
+                        st.buckets[BUCKETS.iter().position(|&x| us <= x).unwrap_or(BUCKETS.len())].fetch_add(1, Relaxed);
+                        st.recent.push(us);
+                        return Answer {
+                            status: 200,
+                            ctype: "application/json; charset=utf-8",
+                            body: a.0.clone(),
+                            extra: format!("X-Search-Micros: {us}\r\nX-Shards: {}\r\n", a.1),
+                        };
                     }
-                    st.micros.fetch_add(us, Relaxed);
-                    st.buckets[BUCKETS.iter().position(|&x| us <= x).unwrap_or(BUCKETS.len())].fetch_add(1, Relaxed);
-                    st.recent.push(us);
-                    return Answer {
-                        status: 200,
-                        ctype: "application/json; charset=utf-8",
-                        body: a.0.clone(),
-                        extra: format!("X-Search-Micros: {us}\r\nX-Shards: {}\r\n", a.1),
-                    };
+                    crate::memo::Lookup::Hit(_) => None,
+                    crate::memo::Lookup::Miss(t) => t,
                 }
-                crate::memo::Lookup::Hit(_) => None,
-                crate::memo::Lookup::Miss(t) => t,
             };
             let mut guard = FlightGuard { answers: &w.answers, key: &key, ticket };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -491,7 +496,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 stage::add(Stage::Search, t_search);
                 let asked: Vec<&str> = asked.iter().map(|&i| w.shards[i].meta.cc.as_str()).collect();
                 let t_json = Instant::now();
-                let body = w.photon_json(&hits, &lang);
+                let body = if debug { w.photon_json_debug(&hits, &lang, &p) } else { w.photon_json(&hits, &lang) };
                 stage::add(Stage::Json, t_json);
                 (hits.len(), body, asked.join(","))
             }));
