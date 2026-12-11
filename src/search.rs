@@ -877,7 +877,9 @@ const MAX_LEFT_OUT_RUNS: usize = 32;
 // (the candidates that the searches of one fallback score together: an address of rare words scores a few hundred
 // a search and never reaches it, a query of common words stops after a few searches)
 const MAX_LEFT_OUT_CANDIDATES: usize = 4 * MAX_CANDIDATES;
-const LEFT_OUT_PENALTY: f32 = 0.4;
+// Each left-out word costs `LEFT_OUT_PENALTY`, matching `missing_cost` (2.0) in `run()` so a cross-shard
+// `without_words` fallback that dropped 2 of 4 words never outscores a shard that matched 3 of 4 words (#37).
+const LEFT_OUT_PENALTY: f32 = 2.0;
 
 /// The best entries that have every word of the query but a few: the words that no entry has, and then the
 /// fewest others that let an entry have the rest (at most `MAX_LEFT_OUT` of them, in at most `MAX_LEFT_OUT_RUNS`
@@ -1824,7 +1826,7 @@ fn run(
             if area_named && !in_area {
                 continue;
             }
-            score -= LEFT_OUT_PENALTY * unmatched as f32;
+            score -= 0.4 * unmatched as f32;
         }
         if let Some(b) = p.bbox {
             let (fx, fy) = (hx as f64 / UNIT, hy as f64 / UNIT);

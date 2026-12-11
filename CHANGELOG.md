@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.19 (2026-12-11)
+
+Fixed positionless multi-shard routing when running without `world.idx` and cross-shard `without_words` score inversion (`#37`). Zero accuracy or throughput regressions against `v0.1.18`, 100% compatible with existing `v3` shards. Thanks to @bator for the bug report.
+
+### Fixed
+- **Admin- and posting-weighted shard ranking in `World::guess()` (`#37`, `src/world.rs`):** In multi-country deployments without `world.idx`, `World::guess()` previously picked the top 6 matching shards strictly by total shard entry count (`s.meta.entries`), silently truncating smaller country shards like `hu.idx` whenever more than 6 larger shards happened to carry incidental street or POI mentions (`Bela-Bartok-Weg`, `Budapester Straße`). `guess()` now ranks matching shards using in-RAM `LEVEL0` admin-area coverage (`AdmWords` + `AdmMemOff`) and rarest-word posting/admin weight (`max_adm_bytes.min(100_000) + min_post * 16`). Positionless queries such as `Bartók Béla út, Budapest`, `Liszt Ferenc tér, Budapest`, and `Liszt Ferenc tér` now route directly to `hu.idx` even across 50+ European shards without `world.idx`.
+- **Cross-shard `without_words` penalty (`#37`, `src/search.rs`):** Aligned `LEFT_OUT_PENALTY` (`0.4 -> 2.0`) with `missing_cost` (`2.0`) in `run()`, while keeping the extra `0.4` penalty for unmatched kept words inside `partial`. Dropping 2 of 4 words in a foreign shard's `without_words` fallback (e.g. `ro.idx` dropping `út` and `Szeged` for `Bartók Béla út 10, Szeged`) can no longer outscore a shard that matched 3 of 4 words directly (`hu.idx`).
+- **Tests (`tests/roundtrip.rs`):** Added multi-shard regression test without `world.idx` verifying admin and native shard ranking across 8 shards (`92/92` tests passing).
+
+### Before vs after (`v0.1.18` vs `v0.1.19`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.18` | `v0.1.19` | Delta |
+| --- | ---: | ---: | ---: |
+| **Planet 220 (`mixed-view-8`)** | 8,521.5 req/s (p99 7.36 ms) | **8,541.4 req/s (p99 7.40 ms)** | **+0.2% RPS** |
+| **DE typo/half (`de-view-8`)** | 10,335.1 req/s (p99 4.49 ms) | **10,405.2 req/s (p99 4.44 ms)** | **+0.7% RPS, -1.2% p99** |
+| **AT / DE view-8 + AT rev-8 accuracy** | 1,353 / 1,373 / 329 | **1,353 / 1,373 / 329** | **+0.000 (0 regressions)** |
+
 ## 0.1.18 (2026-12-11)
 
 Soft street-kind equivalence (`#34`), prevention of unrelated-street house-number bleed (`#35`), and Dutch postcode parsing in full addresses (`#36`). Zero throughput or accuracy regressions against `v0.1.17` across 20,852 sealed queries, 100% compatible with existing `v3` shards. Thanks to @devskale (`#34`, `#35`) and @Danferno (`#36`) for the sharp bug reports.

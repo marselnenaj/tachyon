@@ -2139,3 +2139,150 @@ fn nl_postcode_in_full_address_matches_exact_house() {
     assert_eq!(s.str(e.postcode).as_deref(), Some("3521 CB"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn guess_without_world_shard_ranks_admin_and_native_shards_over_larger_shards() {
+    // Issue #37: in a multi-country deployment without world.idx, World::guess() previously picked the
+    // 6 largest shards by entry count, silently dropping smaller country shards (like hu.idx) when >6
+    // larger shards happened to contain incidental street/POI matches for the query words.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-guess-rank", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create 7 "large" foreign shards that each have more entries than `hu` and happen to contain
+    // incidental tokens ("bartok", "bela", "ut", "budapest", "liszt", "ferenc", "ter") in street/POI names.
+    for (idx, cc) in ["de", "fr", "it", "es", "pl", "gb", "ro"].iter().enumerate() {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for k in 0..30u32 {
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::Street,
+                key: "highway".into(),
+                value: "residential".into(),
+                names: vec![format!("Filler Street {idx}-{k}")],
+                city: format!("City{idx}"),
+                cc: (*cc).into(),
+                lon: 2.0 + idx as f64,
+                lat: 48.0 + k as f64 * 0.001,
+                importance: 0.1,
+                osm_type: b'W',
+                osm_id: 1000 + idx as u64 * 100 + k as u64,
+                ..Default::default()
+            });
+        }
+        // Incidental mentions of all query words (not as admin city!)
+        for (j, name) in ["Bela Bartok Weg", "Ut Strasse", "Budapester Strasse", "Liszt Ferenc Ter Park"].iter().enumerate() {
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::Street,
+                key: "highway".into(),
+                value: "residential".into(),
+                names: vec![(*name).into()],
+                city: format!("City{idx}"),
+                cc: (*cc).into(),
+                lon: 2.0 + idx as f64,
+                lat: 48.5 + j as f64 * 0.001,
+                importance: 0.1,
+                osm_type: b'W',
+                osm_id: 9000 + idx as u64 * 10 + j as u64,
+                ..Default::default()
+            });
+        }
+        // Give `ro` a house 10 on "Bela Bartok Weg" to test cross-shard without_words scoring too
+        if *cc == "ro" {
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                key: "place".into(),
+                value: "house".into(),
+                street: "Bela Bartok Weg".into(),
+                housenumber: "10".into(),
+                city: format!("City{idx}"),
+                cc: "ro".into(),
+                lon: 2.0 + idx as f64,
+                lat: 48.5001,
+                ..Default::default()
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    // Create smaller `hu` shard with actual Budapest admin entries and Hungarian streets
+    let mut hu = Builder::new("hu", text::country_langs("hu"));
+    for k in 0..10u32 {
+        hu.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec![format!("Bartók Béla út {k}")],
+            city: "Budapest".into(),
+            cc: "hu".into(),
+            lon: 19.04 + k as f64 * 0.001,
+            lat: 47.48,
+            importance: 0.2,
+            osm_type: b'W',
+            osm_id: 50000 + k as u64,
+            ..Default::default()
+        });
+    }
+    hu.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "service".into(),
+        names: vec!["Bartók Béla út".into()],
+        postcode: "1111".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.0402,
+        lat: 47.479,
+        importance: 0.3,
+        osm_type: b'W',
+        osm_id: 894166780,
+        ..Default::default()
+    });
+    hu.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        key: "place".into(),
+        value: "house".into(),
+        street: "Bartók Béla út".into(),
+        housenumber: "10".into(),
+        postcode: "1111".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.0403,
+        lat: 47.4791,
+        ..Default::default()
+    });
+    for k in 0..6u32 {
+        hu.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "footway".into(),
+            names: vec!["Liszt Ferenc tér".into()],
+            postcode: format!("10{k}1"),
+            city: if k == 0 { "Budapest".into() } else { format!("Town{k}") },
+            cc: "hu".into(),
+            lon: 19.064 + k as f64 * 0.2,
+            lat: 47.503,
+            importance: if k == 0 { 0.3 } else { 0.1 },
+            osm_type: b'W',
+            osm_id: 310661611 + k as u64,
+            ..Default::default()
+        });
+    }
+    hu.finish(&dir.join("hu.idx"), "test").unwrap();
+
+    // Open WITHOUT world.idx
+    let w = World::open(&dir).unwrap();
+    for (q, want_name) in [
+        ("Bartók Béla út, Budapest", "Bartók Béla út"),
+        ("Bartok Bela ut, Budapest", "Bartók Béla út"),
+        ("Bartók Béla út 10, Budapest", "Bartók Béla út"),
+        ("Liszt Ferenc tér, Budapest", "Liszt Ferenc tér"),
+        ("Liszt Ferenc tér", "Liszt Ferenc tér"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "{q}: expected results without world.idx");
+        let s = &w.shards[hits[0].shard as usize];
+        assert_eq!(s.meta.cc, "hu", "{q}: expected hu shard first, got {}", s.meta.cc);
+        assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some(want_name), "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -533,11 +533,14 @@ impl World {
         (self.merge(p, hits), asked)
     }
 
-    /// The largest shards that know every word as typed (the last a beginning), at most six.
-    /// Pre-filters through each shard's compact `WordBloom` so irrelevant shards never fault in their dictionaries.
+    /// The most relevant shards that know every word as typed (the last a beginning), at most six.
+    /// Pre-filters through each shard's compact `WordBloom` so irrelevant shards never fault in their dictionaries,
+    /// then ranks matching shards by admin-place coverage (e.g. "Budapest" / "Szeged" in `hu.idx`) and rarest-word
+    /// posting weight rather than raw shard size alone so smaller country shards are never crowded out by larger
+    /// countries with incidental street-name or POI matches (#37).
     fn guess(&self, p: &Query) -> Vec<usize> {
         let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
-        let mut known: Vec<(u64, usize)> = Vec::new();
+        let mut known: Vec<(u64, u64, usize)> = Vec::new();
         for (i, s) in self.shards.iter().enumerate() {
             if Some(i) == self.world {
                 continue;
@@ -575,32 +578,67 @@ impl World {
                 continue;
             }
             let dict = s.dict();
-            let all = words.iter().enumerate().all(|(k, w)| {
-                (skip_digits && w.as_bytes()[0].is_ascii_digit())
-                    || if k + 1 == n {
-                        let (a, b) = dict.prefix_range(w);
-                        b > a
-                    } else {
-                        dict.find(w).is_some()
+            let mut all = true;
+            let mut max_adm_bytes = 0u64;
+            let mut min_post = u64::MAX;
+            let mut score_range = |lo: u32, hi: u32| {
+                let hi_cap = hi.min(lo.saturating_add(8));
+                let aw = s.adm_with(lo, hi_cap);
+                let mut ab = 0u64;
+                for &entry in aw.iter().take(16) {
+                    ab = ab.saturating_add(s.adm_member_bytes(entry as u32) as u64);
+                }
+                max_adm_bytes = max_adm_bytes.max(ab);
+                let pb = (s.post_bytes(lo, hi_cap) as u64).max(ab);
+                min_post = min_post.min(pb);
+            };
+            for (k, w) in words.iter().enumerate() {
+                if skip_digits && w.as_bytes()[0].is_ascii_digit() {
+                    continue;
+                }
+                if k + 1 == n {
+                    let (a, b) = dict.prefix_range(w);
+                    if b > a {
+                        score_range(a, b);
+                        continue;
                     }
-                    || (n >= 2
-                        && crate::text::split_suffix(w, s.meta.langs).is_some_and(|(st, sf)| {
-                            dict.find(st).is_some()
-                                && if k + 1 == n {
-                                    let (a, b) = dict.prefix_range(sf);
-                                    b > a
-                                } else {
-                                    dict.find(sf).is_some()
-                                }
-                        }))
-                    || crate::text::directional_alt(w, s.meta.langs).is_some_and(|alt| dict.find(alt).is_some())
-            });
+                } else if let Some(id) = dict.find(w) {
+                    score_range(id, id + 1);
+                    continue;
+                }
+                if n >= 2 {
+                    if let Some((st, sf)) = crate::text::split_suffix(w, s.meta.langs) {
+                        if let Some(st_id) = dict.find(st) {
+                            let sf_ok = if k + 1 == n {
+                                let (a, b) = dict.prefix_range(sf);
+                                b > a
+                            } else {
+                                dict.find(sf).is_some()
+                            };
+                            if sf_ok {
+                                score_range(st_id, st_id + 1);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(alt_id) = crate::text::directional_alt(w, s.meta.langs).and_then(|alt| dict.find(alt)) {
+                    score_range(alt_id, alt_id + 1);
+                    continue;
+                }
+                all = false;
+                break;
+            }
             if all {
-                known.push((s.meta.entries, i));
+                if min_post == u64::MAX {
+                    min_post = 0;
+                }
+                let rank = max_adm_bytes.min(100_000).saturating_add(min_post.saturating_mul(16));
+                known.push((rank, s.meta.entries, i));
             }
         }
         known.sort_unstable_by(|a, b| b.cmp(a));
-        known.iter().take(6).map(|&(_, i)| i).collect()
+        known.iter().take(6).map(|&(_, _, i)| i).collect()
     }
 
     fn ask(&self, p: &Query, shards: &[usize], guessed: usize, world_hits: Option<Vec<Hit>>) -> (Vec<Hit>, Vec<usize>) {
