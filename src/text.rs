@@ -495,6 +495,40 @@ fn strip_num_prefix(raw: &str) -> Option<&str> {
     rest.starts_with(|c: char| c.is_ascii_digit()).then_some(rest)
 }
 
+/// Strips an unambiguous trailing comma-separated country abbreviation (`", UK"`, `", USA"`, `", UAE"` and dotted
+/// variants) and returns the remaining query text together with its ISO-3166-1 alpha-2 country code.
+/// Only matches when non-empty alphanumeric text precedes the comma, so bare queries (`"UK"`, `"HSBC UK"`) stay untouched.
+pub fn strip_country_qualifier(q: &str) -> Option<(&str, &'static str)> {
+    let comma = q.rfind(',')?;
+    let before = q[..comma].trim();
+    if before.is_empty() || !before.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let after = q[comma + 1..].trim();
+    if after.len() < 2 || after.len() > 6 || !after.is_ascii() {
+        return None;
+    }
+    let mut compact = [0u8; 6];
+    let mut n = 0usize;
+    for b in after.bytes() {
+        if b == b'.' {
+            continue;
+        }
+        if !b.is_ascii_alphabetic() || n >= compact.len() {
+            return None;
+        }
+        compact[n] = b.to_ascii_lowercase();
+        n += 1;
+    }
+    let cc = match &compact[..n] {
+        b"uk" => "gb",
+        b"usa" => "us",
+        b"uae" => "ae",
+        _ => return None,
+    };
+    Some((before, cc))
+}
+
 /// Standalone house-number prefix (`N° 681`, `Nº 681`, `Nr. 12`, `No. 12`) immediately before a number token.
 fn is_standalone_num_prefix(raw: &str, seg_has_text: bool) -> bool {
     let clean = raw.trim_end_matches([',', ';']);
@@ -1234,6 +1268,16 @@ mod tests {
         assert_eq!(directional_alt("northwest", EN), Some("nw"));
         assert_eq!(directional_alt("n", DE), None);
         assert_eq!(words("Rue Saint-Honoré", 0), vec!["rue", "saint", "honore"]);
+        assert_eq!(strip_country_qualifier("Cambridge, UK"), Some(("Cambridge", "gb")));
+        assert_eq!(strip_country_qualifier("Cambridge, U.K."), Some(("Cambridge", "gb")));
+        assert_eq!(strip_country_qualifier("10 Downing St, London, UK"), Some(("10 Downing St, London", "gb")));
+        assert_eq!(strip_country_qualifier("Austin, USA"), Some(("Austin", "us")));
+        assert_eq!(strip_country_qualifier("Austin, U.S.A."), Some(("Austin", "us")));
+        assert_eq!(strip_country_qualifier("Dubai, UAE"), Some(("Dubai", "ae")));
+        assert_eq!(strip_country_qualifier("HSBC UK"), None);
+        assert_eq!(strip_country_qualifier("UK"), None);
+        assert_eq!(strip_country_qualifier(", UK"), None);
+        assert_eq!(strip_country_qualifier("Berlin, DE"), None);
     }
     #[test]
     fn scripts_without_spaces() {

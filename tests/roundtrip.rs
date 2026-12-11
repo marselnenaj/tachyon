@@ -3079,3 +3079,112 @@ fn numeric_postcode_disambiguation_leading_zero_rescue_and_comma_swap_guard() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bilingual_slash_places_and_country_abbreviation_qualifiers() {
+    let dir = std::env::temp_dir().join(format!("tachyon-bilingual-cc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Bilingual slash place ("Donostia / San Sebastián", name:en = "San Sebastián") beats smaller single-name namesake (#38)
+    let mut b_es = Builder::new("es", tachyon::text::ES);
+    b_es.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Donostia / San Sebastián".into()],
+        name_en: "San Sebastián".into(),
+        cc: "es".into(),
+        lon: -1.981,
+        lat: 43.318,
+        importance: 0.72,
+        osm_type: b'R',
+        osm_id: 4001,
+        ..Default::default()
+    });
+    b_es.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "suburb".into(),
+        names: vec!["San Sebastián".into()],
+        cc: "es".into(),
+        lon: -16.254,
+        lat: 28.463,
+        importance: 0.25,
+        osm_type: b'N',
+        osm_id: 4002,
+        ..Default::default()
+    });
+    b_es.finish(&dir.join("es.idx"), "test").unwrap();
+
+    // 2. Country qualifier ("Cambridge, UK") routes to gb.idx and returns Cambridge city rather than "HSBC UK" (#38)
+    let mut b_gb = Builder::new("gb", tachyon::text::EN);
+    b_gb.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Cambridge".into()],
+        cc: "gb".into(),
+        lon: 0.121,
+        lat: 52.205,
+        importance: 0.70,
+        osm_type: b'R',
+        osm_id: 4010,
+        ..Default::default()
+    });
+    b_gb.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "bank".into(),
+        names: vec!["HSBC UK".into()],
+        city: "Cambridge".into(),
+        cc: "gb".into(),
+        lon: 0.122,
+        lat: 52.206,
+        importance: 0.15,
+        osm_type: b'N',
+        osm_id: 4011,
+        ..Default::default()
+    });
+    b_gb.finish(&dir.join("gb.idx"), "test").unwrap();
+
+    let mut b_us = Builder::new("us", tachyon::text::EN);
+    b_us.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Cambridge".into()],
+        cc: "us".into(),
+        lon: -71.109,
+        lat: 42.373,
+        importance: 0.75,
+        osm_type: b'R',
+        osm_id: 4020,
+        ..Default::default()
+    });
+    b_us.finish(&dir.join("us.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+
+    let hits = w.search(&Query { q: "San Sebastian".into(), limit: 2, typos: true, ..Default::default() });
+    let s0 = &w.shards[hits[0].shard as usize];
+    assert_eq!(s0.ent(hits[0].ent).osm_id, 4001);
+
+    let (hits, asked) = w.search_traced(&Query { q: "Cambridge, UK".into(), limit: 2, typos: true, ..Default::default() });
+    let s0 = &w.shards[hits[0].shard as usize];
+    assert_eq!(s0.meta.cc, "gb");
+    assert_eq!(s0.ent(hits[0].ent).osm_id, 4010);
+    assert_eq!(asked.len(), 1);
+
+    let (hits, _) = w.search_traced(&Query { q: "Cambridge, USA".into(), limit: 2, typos: true, ..Default::default() });
+    let s0 = &w.shards[hits[0].shard as usize];
+    assert_eq!(s0.meta.cc, "us");
+    assert_eq!(s0.ent(hits[0].ent).osm_id, 4020);
+
+    // Without a comma, "HSBC UK" still resolves to the business itself
+    let hits = w.search(&Query { q: "HSBC UK".into(), limit: 2, typos: true, ..Default::default() });
+    let s0 = &w.shards[hits[0].shard as usize];
+    assert_eq!(s0.ent(hits[0].ent).osm_id, 4011);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

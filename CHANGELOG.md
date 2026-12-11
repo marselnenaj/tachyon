@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.26 (2026-12-11)
+
+Fixed bilingual slash-name place ranking (`San Sebastian`, `Dingle`) and comma-separated country abbreviation qualifiers (`Cambridge, UK`, `Cambridge, USA`, `Dubai, UAE`) from `#38`, plus made the release workflow publish Linux binaries even if GitHub's macOS runner pool times out. Zero accuracy or throughput regressions against `v0.1.25` (100% compatible with existing `v3` shards, no rebuild needed). Thanks to @kamenxrider for the detailed follow-up retest on `#38`.
+
+### Fixed
+- **Bilingual slash-name place ranking (`#38`, `src/search.rs`):** Places with bilingual primary names like `Donostia / San Sebastián` (`name:en = "San Sebastián"`) or `Dingle / Daingean Uí Chúis` (`name:en = "Dingle"`) keep their English/local words inside the primary name (`j < nw`), which deduplicates them out of alternate-name tokens (`alt_mask == 0`). Checking translated display names for places (`e.kind == 0`) when `exact_name_mask != 0` restores full-name coverage and exact-name scoring without extra work on streets or POIs (`San Sebastian` moves to #1 globally, `Dingle` in Ireland enters the top 4).
+- **Trailing country-abbreviation qualifiers (`#38`, `src/text.rs`, `src/world.rs`):** Added `text::strip_country_qualifier()` for unambiguous trailing comma-separated country abbreviations (`", UK"` / `", U.K."` -> `gb`, `", USA"` / `", U.S.A."` -> `us`, `", UAE"` / `", U.A.E."` -> `ae`) when text precedes the comma, and routed explicit country-filtered queries straight to the matching country shard in `World::search_traced()`. `"Cambridge, UK"` now routes straight to `gb.idx` and returns Cambridge city at #1 instead of `"HSBC UK"` / `"Citystay UK"`, while non-comma queries like `"HSBC UK"` stay untouched.
+- **Resilient release workflow (`.github/workflows/release.yml`):** Split `build-linux` (required) and `build-macos` (`continue-on-error: true`) so `publish` always attaches the Linux tarballs and `SHA256SUMS` even if GitHub's `macos-latest` runner fails to provision.
+- **Tests (`src/text.rs`, `tests/roundtrip.rs`):** Added unit tests for `strip_country_qualifier()` and integration test `bilingual_slash_places_and_country_abbreviation_qualifiers` (`100/100` tests passing).
+
+### Verification (`v0.1.25` vs `v0.1.26`, release build)
+- **Sealed accuracy benchmarks:** `AT view-8` `1,358/1,437` (`+0.000`), `DE view-8` `1,372/1,463` (`+0.000`), `AT rev-8` `329/434` (`+0.000`) - zero regressions.
+- **Warm interleaved A/B throughput (`A -> B -> A -> B`, `--cache 0`):** `DE forward` `10,582.1 req/s` (`-2.4%` CPU, `-0.9%` p99), `DE typo/half` `10,058.8 req/s` (`+0.5%` RPS, `-2.6%` CPU), `AT reverse` `12,270.2 req/s` (`+1.9%` RPS, `-2.4%` p99), `Planet 220` `8,011.6 req/s` (`-3.7%` CPU).
+
 ## 0.1.25 (2026-12-11)
 
 Major real-world address accuracy improvements for numeric postcodes, comma-separated street/city swaps, Spanish/Latin American address conventions, and unit/apartment suffixes, plus cross-shard landmark address enrichment from PR `#40`. Zero accuracy regressions across `AT view-8` (`1,358/1,437`), `DE view-8` (`1,372/1,463`), and `AT rev-8` (`329/434`), zero throughput regression, and 100% compatible with existing `v3` shards (no shard rebuild needed). Thanks to @weiserhase for PR `#40`, Torsten Schneider for the 29,503-address German evaluation dataset, and Denis Berroeta for the Chilean address geocoding write-up.

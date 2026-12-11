@@ -1801,11 +1801,16 @@ fn run(
         let mut full_exact = unmatched == 0 && kind_swaps == 0 && exact & all_words == all_words;
         // When a place (`kind == 0`) or named landmark/POI (`kind == 2`) matches its English or translated display
         // name completely ("Rome" -> Roma, "Athens" -> Αθήνα, "Eiffel Tower" -> Tour Eiffel, "Colosseum" -> Colosseo,
-        // "Tokyo" -> 東京都), score it on par with an exact local-name match so major cities and landmarks do not lose
-        // to small namesakes or replicas.
-        if (e.kind == 0 || e.kind == 2) && alt_mask != 0 && unmatched == 0 && !full_exact {
+        // "Tokyo" -> 東京都, "San Sebastián" -> "Donostia / San Sebastián", "Dingle" -> "Dingle / Daingean Uí Chúis"),
+        // score it on par with an exact local-name match so major cities and landmarks do not lose to small namesakes
+        // or replicas. Places check translated display names even when `alt_mask == 0` because bilingual slash names
+        // keep their English/local words in the primary name (`j < nw`) and deduplicate them out of `alt` tokens (#38).
+        if ((e.kind == 0 && exact_name_mask != 0) || ((e.kind == 0 || e.kind == 2) && alt_mask != 0))
+            && unmatched == 0
+            && !full_exact
+        {
             let matches_full = |sid: u32, buf: &mut String| -> bool {
-                if sid == NONE {
+                if sid == NONE || sid == e.name {
                     return false;
                 }
                 let aw = text::words(s.strs().get(sid, buf), s.meta.langs);

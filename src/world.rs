@@ -390,6 +390,43 @@ impl World {
 
     /// The answers, and the shards that were asked for them.
     pub fn search_traced(&self, p: &Query) -> (Vec<Hit>, Vec<usize>) {
+        let owned_q: Query;
+        let p = if p.filter.as_ref().and_then(|f| f.country.as_deref()).is_none() {
+            if let Some((stripped, cc)) = crate::text::strip_country_qualifier(&p.q) {
+                let mut flt = p.filter.as_deref().cloned().unwrap_or_default();
+                flt.country = Some(cc.to_string());
+                owned_q = Query { q: stripped.to_string(), filter: Some(std::sync::Arc::new(flt)), ..p.clone() };
+                &owned_q
+            } else {
+                p
+            }
+        } else {
+            p
+        };
+        if let Some(want_cc) = p.filter.as_ref().and_then(|f| f.country.as_deref()) {
+            if self.shards.len() > 1 {
+                let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
+                if let Some(i) = self
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, s)| Some(idx) != self.world && s.meta.cc.eq_ignore_ascii_case(want_cc))
+                {
+                    if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
+                        self.asked[i].fetch_add(1, Relaxed);
+                        let (h, _) = search::search_memo(&self.shards[i], i as u16, p, Some(&self.memo));
+                        return (self.merge(p, h), vec![i]);
+                    }
+                    return (Vec::new(), Vec::new());
+                }
+                if let Some(w) = self.world {
+                    self.asked[w].fetch_add(1, Relaxed);
+                    let (h, _) = search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo));
+                    return (self.merge(p, h), vec![w]);
+                }
+                return (Vec::new(), Vec::new());
+            }
+        }
         if let (Some(lon), Some(lat), true) = (p.lon, p.lat, self.shards.len() > 1) {
             return self.search_view(p, lon, lat);
         }
