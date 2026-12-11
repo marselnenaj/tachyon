@@ -2429,3 +2429,162 @@ fn positionless_street_without_city_and_exact_landmark_beat_kind_town() {
     assert_eq!(s.str(s.adm(e.adm).cc).as_deref(), Some("us"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn german_place_prepositions_spa_prefixes_and_overspecific_cities() {
+    // Real-world German address normalization:
+    // 1. Abbreviated place prepositions ("Limburg a d Lahn", "Bad Homburg v d Hoehe", "Wörth a d Isar")
+    //    match both full ("Limburg an der Lahn") and abbreviated ("Wörth a.d.Isar") OSM city names
+    //    without letting POIs carrying "a. d." literally outrank the actual street.
+    // 2. Municipal spa/resort prefixes ("Kurort Oybin", "Ostseebad Boltenhagen") do not cause the city
+    //    node to outrank a matching street inside that town, while querying the town alone still works.
+    // 3. Overspecific city suffixes ("Wesel am Rhein") still find the street in "Wesel", while
+    //    town-first street names starting with "Am" ("Wien, Am Graben") keep "Am" intact.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-de-place-qual", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("de", text::country_langs("de"));
+    // 1a. Limburg an der Lahn: real street vs POI carrying "a. d." literally
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "secondary".into(),
+        names: vec!["Mainzer Straße".into()],
+        postcode: "65550".into(),
+        city: "Limburg an der Lahn".into(),
+        cc: "de".into(),
+        lon: 8.062,
+        lat: 50.383,
+        importance: 0.15,
+        osm_type: b'W',
+        osm_id: 1001,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "courthouse".into(),
+        names: vec!["Amtsgericht Limburg a. d. Lahn".into()],
+        street: "Walderdorffstraße".into(),
+        postcode: "65549".into(),
+        city: "Limburg an der Lahn".into(),
+        cc: "de".into(),
+        lon: 8.063,
+        lat: 50.388,
+        importance: 0.35,
+        osm_type: b'W',
+        osm_id: 1002,
+        ..Default::default()
+    });
+    // 1b. Wörth a.d.Isar (OSM city itself uses "a.d.")
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Landshuter Straße".into()],
+        postcode: "84109".into(),
+        city: "Wörth a.d.Isar".into(),
+        cc: "de".into(),
+        lon: 12.337,
+        lat: 48.623,
+        importance: 0.15,
+        osm_type: b'W',
+        osm_id: 1003,
+        ..Default::default()
+    });
+    // 2. Kurort Oybin: city node with alt_name "Kurort Oybin" vs street in "Oybin"
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "village".into(),
+        names: vec!["Oybin".into(), "Kurort Oybin".into()],
+        postcode: "02797".into(),
+        cc: "de".into(),
+        lon: 14.742,
+        lat: 50.842,
+        importance: 0.45,
+        osm_type: b'N',
+        osm_id: 1004,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "living_street".into(),
+        names: vec!["Hauptstraße".into()],
+        postcode: "02797".into(),
+        city: "Oybin".into(),
+        cc: "de".into(),
+        lon: 14.743,
+        lat: 50.843,
+        importance: 0.12,
+        osm_type: b'W',
+        osm_id: 1005,
+        ..Default::default()
+    });
+    // 3. Wesel am Rhein: street in "Wesel" vs bus stop "Am Schwan" in "Wesel"
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "primary".into(),
+        names: vec!["Brüner Landstraße".into()],
+        postcode: "46485".into(),
+        city: "Wesel".into(),
+        cc: "de".into(),
+        lon: 6.645,
+        lat: 51.671,
+        importance: 0.15,
+        osm_type: b'W',
+        osm_id: 1006,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "highway".into(),
+        value: "bus_stop".into(),
+        names: vec!["Am Schwan".into()],
+        postcode: "46485".into(),
+        city: "Wesel".into(),
+        cc: "de".into(),
+        lon: 6.646,
+        lat: 51.672,
+        importance: 0.25,
+        osm_type: b'N',
+        osm_id: 1007,
+        ..Default::default()
+    });
+    // Town-first street starting with "Am" must stay intact
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "residential".into(),
+        names: vec!["Am Graben".into()],
+        postcode: "46485".into(),
+        city: "Wesel".into(),
+        cc: "de".into(),
+        lon: 6.647,
+        lat: 51.673,
+        importance: 0.15,
+        osm_type: b'W',
+        osm_id: 1008,
+        ..Default::default()
+    });
+    b.finish(&dir.join("de.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let s = &w.shards[0];
+    for (q, want) in [
+        ("Mainzerstr., 65550 Limburg a d Lahn", "Mainzer Straße"),
+        ("Landshuterstr., 84109 Woerth a d Isar", "Landshuter Straße"),
+        ("Hauptstr., 02797 Kurort Oybin", "Hauptstraße"),
+        ("Kurort Oybin", "Oybin"),
+        ("Bruener Landstr., 46485 Wesel am Rhein", "Brüner Landstraße"),
+        ("Wesel, Am Graben", "Am Graben"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "{q}: expected hits");
+        assert_eq!(s.str(s.ent(hits[0].ent).name).as_deref(), Some(want), "{q}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

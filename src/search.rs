@@ -753,6 +753,89 @@ fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u32) 
     false
 }
 
+/// Drops German abbreviated place prepositions (`Limburg a d Lahn`, `Bad Homburg v d Hoehe`, `Au i d Hallertau`,
+/// `Altdorf b. Nuernberg`, `Gmund a. Tegernsee`), post-comma city-qualifier prepositions (`Wesel am Rhein`,
+/// `Bad Wildbad im Schwarzwald`), and municipal spa/resort prefixes (`Kurort Oybin`, `Ostseebad Boltenhagen`)
+/// in multi-word queries so streets inside those towns are not rejected or outscored by city nodes / POIs that
+/// happen to repeat the abbreviation literally. Zero allocations when no trigger word is present.
+fn strip_de_place_qualifiers<'a>(words: &mut Vec<&'a str>, after_comma_mask: &mut u32) {
+    let n = words.len();
+    if n < 3 {
+        return;
+    }
+    let is_spa = |w: &str| {
+        matches!(
+            w,
+            "kurort" | "luftkurort" | "ostseebad" | "nordseebad" | "seebad" | "heilbad" | "kneippkurort"
+        )
+    };
+    let is_post_prep = |w: &str| {
+        matches!(w, "a" | "b" | "i" | "am" | "an" | "im" | "in" | "der" | "dem" | "den" | "vor" | "bei" | "auf")
+    };
+    // Fast pre-check so normal German queries return in ~10 ns without touching anything.
+    let mut maybe = false;
+    for &w in words.iter() {
+        if w.len() <= 3 && matches!(w, "a" | "b" | "d" | "i" | "v" | "am" | "an" | "im" | "in" | "der" | "dem" | "den" | "vor" | "bei" | "auf")
+            || is_spa(w)
+        {
+            maybe = true;
+            break;
+        }
+    }
+    if !maybe {
+        return;
+    }
+    let mask = *after_comma_mask;
+    let after = |i: usize| i < 32 && (mask & (1 << i)) != 0;
+    let mut drop = [false; MAX_WORDS];
+    let mut dropped = 0usize;
+    let mut i = 0;
+    while i < n {
+        // Two-token abbreviated German place prepositions ("a d", "v d", "i d") between words: works with or
+        // without a comma ("Limburg a d Lahn", "Bad Homburg v d Hoehe", "Au i d Hallertau", "Wörth a.d.Isar").
+        if n >= 4 && i > 0 && i + 2 < n && matches!((words[i], words[i + 1]), ("a" | "v" | "i", "d")) {
+            drop[i] = true;
+            drop[i + 1] = true;
+            dropped += 2;
+            i += 2;
+            continue;
+        }
+        // Municipal spa/resort prefixes before a town name ("Hauptstr., 02797 Kurort Oybin",
+        // "Ostseeallee, 23946 Ostseebad Boltenhagen"): keep if the query only names the town itself (`n < 3`).
+        if is_spa(words[i]) && i + 1 < n && (after(i) || i > 0) {
+            drop[i] = true;
+            dropped += 1;
+            i += 1;
+            continue;
+        }
+        // Prepositions strictly between two post-comma place words ("Wesel am Rhein", "Altdorf b. Nuernberg",
+        // "Gmund a. Tegernsee", "Bad Wildbad im Schwarzwald"): never triggers on street prefixes like
+        // "Wien, Am Graben" because `i - 1` is before the comma.
+        if i > 0 && i + 1 < n && after(i - 1) && after(i) && after(i + 1) && is_post_prep(words[i]) {
+            drop[i] = true;
+            dropped += 1;
+        }
+        i += 1;
+    }
+    if dropped == 0 || n - dropped < 2 {
+        return;
+    }
+    let mut new_mask = 0u32;
+    let mut out_idx = 0usize;
+    for idx in 0..n {
+        if drop[idx] {
+            continue;
+        }
+        if after(idx) && out_idx < 32 {
+            new_mask |= 1 << out_idx;
+        }
+        words[out_idx] = words[idx];
+        out_idx += 1;
+    }
+    words.truncate(out_idx);
+    *after_comma_mask = new_mask;
+}
+
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let all = words_of(&p.q, s.meta.langs);
     if all.is_empty() || s.n_ents == 0 {
@@ -773,7 +856,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         nums.clear();
         last_text = true;
     }
-    let after_comma_mask: u32 = if let Some((_, after)) = p.q.split_once(',') {
+    let mut after_comma_mask: u32 = if let Some((_, after)) = p.q.split_once(',') {
         let after_words = text::words(after, s.meta.langs);
         let mut mask = 0u32;
         for (i, w) in words.iter().enumerate() {
@@ -785,6 +868,9 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     } else {
         0
     };
+    if s.meta.langs & text::DE != 0 && words.len() >= 3 {
+        strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
+    }
     SCRATCH.with(|m| {
         let sc = &mut *m.borrow_mut();
         // Most queries are spelled right. From two words on, the words are first taken as typed; only when no

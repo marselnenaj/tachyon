@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.21 (2026-12-11)
+
+German place-name qualifier normalization for abbreviated prepositions (`Limburg a d Lahn`, `Bad Homburg v d Hoehe`, `Au i d Hallertau`, `Altdorf b. Nuernberg`), municipal spa/resort prefixes (`Kurort Oybin`, `Ostseebad Boltenhagen`), and overspecific post-comma city suffixes (`Wesel am Rhein`, `Bad Wildbad im Schwarzwald`). Zero accuracy or throughput regressions against `v0.1.20`, 100% compatible with existing `v3` shards.
+
+### Improved
+- **German place-qualifier normalization (`src/search.rs`):** Added a zero-allocation pre-pass (`strip_de_place_qualifiers`, gated to `DE` shards on queries with 3+ words):
+  - Drops two-token abbreviated German place prepositions (`a d`, `v d`, `i d`) between words so addresses match both full (`Limburg an der Lahn`, `Bad Homburg vor der Höhe`, `Bernstadt auf dem Eigen`) and abbreviated (`Wörth a.d.Isar`) OSM city names without letting POIs that literally carry `a. d.` outrank the actual street.
+  - Drops municipal spa/resort prefixes (`Kurort`, `Luftkurort`, `Ostseebad`, `Nordseebad`, `Seebad`, `Heilbad`, `Kneippkurort`) in multi-word address queries so streets in towns whose `addr:city` omits the prefix (`Oybin`, `Boltenhagen`, `Binz`) outrank the city node, while standalone town queries (`Kurort Oybin`) stay unchanged.
+  - Drops prepositions strictly between two post-comma place words (`Wesel am Rhein`, `Bad Wildbad im Schwarzwald`, `Altdorf b. Nuernberg`, `Gmund a. Tegernsee`) without touching town-first street prefixes (`Wesel, Am Graben`).
+- **Tests (`tests/roundtrip.rs`):** Added regression test covering all three German address patterns (`94/94` tests passing).
+
+### Before vs after (`v0.1.20` vs `v0.1.21`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.20` | `v0.1.21` | Delta |
+| --- | ---: | ---: | ---: |
+| **Planet 220 (`mixed-view-8`)** | 8,480.1 req/s (p99 7.49 ms) | **8,518.4 req/s (p99 7.38 ms)** | **+0.5% RPS, -0.9% CPU, -1.5% p99** |
+| **DE typo/half (`de-view-8`)** | 10,310.4 req/s (481 us/q CPU) | **10,266.3 req/s (477 us/q CPU)** | **-0.9% CPU, -0.2% p99** |
+| **AT / DE view-8 + AT rev-8 accuracy** | 1,354 / 1,372 / 329 | **1,354 / 1,372 / 329** | **+0.000 (0 regressions)** |
+
 ## 0.1.20 (2026-12-11)
 
 Fixed positionless street routing when `world.idx` matches generic street-kind words (`Mariahilfer Strasse`), ensured exact multi-word full-name landmarks (`Central Park`) outrank `kind_town` admin matches (`Yamashita Park`), and documented planet dump build RAM needs in `README.md` (`#38`). Zero accuracy or throughput regressions against `v0.1.19`, 100% compatible with existing `v3` shards. Thanks to @kamenxrider for the detailed benchmark and bug report.
