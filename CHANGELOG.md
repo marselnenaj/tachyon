@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.17 (2026-12-11)
+
+SWAR 3-to-8-byte varint decoding (`PR #33`), faster planar distance math without `fmod`/`hypot`, and top-k selection replacing full sorts on large result sets (-8.6% to -16.7% search/reverse CPU on top of `v0.1.16`, 0 accuracy regressions, 100% compatible with existing `v3` shards). Thanks to @weiserhase (Jan Keller, PR #33 and Issue #32 profiling).
+
+### Performance
+- **Branchless 3-to-8-byte varint fast-path (PR #33):** `format::get` now loads 8 bytes at once (`b.get(p..p + 8)`), finds the first terminating byte with a clear high bit, and packs the 7-bit groups via SWAR bit shifts with zero `unsafe`. `Shard::ent_raw` reads directly inside the `EntData` section (with `assert!(p <= next_p)`) so trailing varints of a record also hit the 8-byte fast-path. Verified against `get_slow` across 20,000 randomized fuzz rounds and all 7-bit boundary values.
+- **Faster distance math (`src/search.rs`):** Removed `fmod` (`% 360.0`) on normal longitudes and replaced libm `hypot` with `(dx * dx + dy * dy).sqrt()` in `search::metres`. Hoisted per-query `kx = 111_320.0 * lat.to_radians().cos()` and `kind_scale` out of the `Score` candidate loop (`metres_kx`).
+- **Top-k selection (`src/search.rs`, `src/world.rs`):** Replaced full `sort_by` with `select_nth_unstable_by` + deterministic tie-breaking when candidate counts exceed `3 * top_k` in forward search and `3 * limit` in `/reverse`, falling back to sorting the tail only if deduplication needs more hits.
+
+### Before vs after (`v0.1.16` vs `v0.1.17`, release build)
+
+Measured on the same machine and existing `v3` shards (warm interleaved `A -> B -> A -> B`, 8 server workers, 16 load clients, `--cache 0`):
+
+| Metric | `v0.1.16` | `v0.1.17` | Delta |
+| --- | ---: | ---: | ---: |
+| **DE forward (`de-view-8`)** | 10,820.6 req/s (342 us/q CPU) | **11,231.4 req/s (312 us/q CPU)** | **+3.8% RPS, -8.6% CPU** |
+| **DE typo/half (`de-view-8`)** | 10,042.2 req/s (533 us/q CPU) | **10,365.5 req/s (474 us/q CPU)** | **+3.2% RPS, -11.1% CPU** |
+| **AT reverse (`at-reverse-8`)** | 13,109.5 req/s (127 us/q CPU) | **13,758.9 req/s (106 us/q CPU)** | **+5.0% RPS, -16.7% CPU** |
+| **Planet 220 (`mixed-view-8`)** | 8,249.5 req/s (813 us/q CPU) | **8,309.4 req/s (790 us/q CPU)** | **+0.7% RPS, -2.8% CPU** |
+| **AT / DE forward + AT reverse accuracy** | 1,353 / 1,373 / 329 | **1,353 / 1,373 / 329** | **+0.000 (0 regressions)** |
+
 ## 0.1.16 (2026-12-11)
 
 Hot-path search, reverse, and SIMD performance release (-29.6% whole-planet search CPU, +18.3% planet throughput, -30.6% planet p99 latency, -14.1% reverse CPU, 0 accuracy regressions), ARM64 NEON typo/prefix SIMD support, and backwards-compatible `AdmWords` shard compaction (~220+ MB saved across the 220 planet shards).

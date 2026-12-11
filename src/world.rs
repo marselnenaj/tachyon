@@ -902,7 +902,18 @@ impl World {
                     }
                 }
             }
-            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let cmp_rev = |a: &(f64, f64, Hit), b: &(f64, f64, Hit)| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.2.shard.cmp(&b.2.shard))
+                    .then_with(|| a.2.ent.cmp(&b.2.ent))
+                    .then_with(|| a.2.num.cmp(&b.2.num))
+            };
+            if limit > 0 && found.len() > limit.saturating_mul(3) {
+                let (head, _, _) = found.select_nth_unstable_by(limit, cmp_rev);
+                head.sort_unstable_by(cmp_rev);
+            } else {
+                found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
             found
                 .iter()
                 .take(limit)

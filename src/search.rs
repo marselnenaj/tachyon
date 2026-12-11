@@ -516,14 +516,34 @@ fn in_range(rest: &str, a: u32, n: u32) -> bool {
     }
 }
 
+#[inline]
 pub fn metres(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
-    let mut dlon = (lon1 - lon2) % 360.0;
+    let mut dlon = lon1 - lon2;
+    if dlon.abs() > 360.0 {
+        dlon %= 360.0;
+    }
     if dlon > 180.0 {
         dlon -= 360.0;
     } else if dlon < -180.0 {
         dlon += 360.0;
     }
-    (dlon * 111_320.0 * lat1.to_radians().cos()).hypot((lat1 - lat2) * 110_540.0)
+    let dx = dlon * 111_320.0 * lat1.to_radians().cos();
+    let dy = (lat1 - lat2) * 110_540.0;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Fast planar distance when `kx = 111_320.0 * lat1.to_radians().cos()` is already precomputed for a query.
+#[inline(always)]
+fn metres_kx(lon1: f64, lat1: f64, lon2: f64, lat2: f64, kx: f64) -> f64 {
+    let mut dlon = lon1 - lon2;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    let dx = dlon * kx;
+    let dy = (lat1 - lat2) * 110_540.0;
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// The best entries of one shard for a query. `shard` is only written into the hits.
@@ -1269,6 +1289,11 @@ fn run(
         }
     }
     let mut cursor = (usize::MAX, 0usize, 0usize);
+    let pos_geo = p.lon.zip(p.lat).map(|(lon, lat)| {
+        let kx = 111_320.0 * lat.to_radians().cos();
+        let kind_scale = (crate::world::view_km(lat, p.zoom) / 4.0).max(0.5) as f32;
+        (lon, lat, kx, kind_scale)
+    });
     let ncands = cands.len();
     for (ci, &id) in cands.iter().enumerate() {
         if ci + 4 < ncands {
@@ -1764,7 +1789,7 @@ fn run(
                 0.8
             } * missing as f32;
         }
-        if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
+        if let Some((lon, lat, kx, kind_scale)) = pos_geo {
             // near the centre of the map first: use exact house coordinates for houses, and nearest point on the
             // bounding box for streets so long highways/avenues are not penalized by a far centroid
             let (px, py) = if num != NONE {
@@ -1778,13 +1803,12 @@ fn run(
             } else {
                 (e.lon(), e.lat())
             };
-            let km = metres(lon, lat, px, py) / 1000.0;
+            let km = metres_kx(lon, lat, px, py, kx) / 1000.0;
             score += 2.0 / (1.0 + km as f32 / 3.0);
             if kind_hit {
                 // objects of the kind asked for, nearest first, over the scale of the view: before anything that
                 // only carries the word in its name
-                let scale = (crate::world::view_km(lat, p.zoom) / 4.0).max(0.5) as f32;
-                score += 3.0 + 3.0 / (1.0 + km as f32 / scale);
+                score += 3.0 + 3.0 / (1.0 + km as f32 / kind_scale);
             }
         }
         hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, e.name, e.kind));
@@ -1805,21 +1829,41 @@ fn run(
             hits.len()
         );
     }
-    hits.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+    // Top-k selection avoids O(N log N) full sort when hundreds/thousands of candidates survive scoring;
+    // deterministic tie-breaker on `(ent, num)` matches the previous stable sort over ascending entry IDs.
+    let cmp_hit = |a: &(Hit, u32, u8), b: &(Hit, u32, u8)| {
+        b.0.score.total_cmp(&a.0.score).then_with(|| a.0.ent.cmp(&b.0.ent)).then_with(|| a.0.num.cmp(&b.0.num))
+    };
+    let top_k = (p.limit.saturating_mul(4)).max(40);
+    let split = if hits.len() > top_k.saturating_mul(3) {
+        let (head, _, _) = hits.select_nth_unstable_by(top_k, cmp_hit);
+        head.sort_unstable_by(cmp_hit);
+        top_k
+    } else {
+        hits.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+        hits.len()
+    };
     // the same thing twice (a station's building and its platform, two pieces of one street, a town node and
     // its boundary): once; distinct feature kinds sharing a name nearby (e.g. a street and a locality) stay separate
     let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
     let mut kept: Vec<(u32, u32, i32, i32, u8)> = Vec::new();
-    for &(h, name, kind) in hits.iter() {
-        let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
-        if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
-            continue;
+    let mut push_dedup = |slice: &[(Hit, u32, u8)]| {
+        for &(h, name, kind) in slice {
+            let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
+            if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
+                continue;
+            }
+            kept.push((name, h.num, h.x, h.y, kind));
+            out.push(h);
+            if out.len() >= p.limit {
+                return true;
+            }
         }
-        kept.push((name, h.num, h.x, h.y, kind));
-        out.push(h);
-        if out.len() >= p.limit {
-            break;
-        }
+        false
+    };
+    if !push_dedup(&hits[..split]) && split < hits.len() {
+        hits[split..].sort_unstable_by(cmp_hit);
+        push_dedup(&hits[split..]);
     }
     (out, full)
 }
