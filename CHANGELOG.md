@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.0-rc.1 (2026-12-12) - Format v4 Pre-release
+
+Pre-release of Tachyon's next-generation `v4` shard format (`rev = 1`), embedded C-ABI library, compact mobile/desktop profiles, international postcodes, opt-in house-number interpolation, multilingual POI categories, and parallel CLI/HTTP batch geocoding. Fully backwards-compatible with existing `v3` shards (including prebuilt GHCR shards).
+
+### Added
+- **Format `v4` rev-1 (`src/format.rs`, `src/build.rs`, `src/search.rs`, `docs/format.md`):** Splits entries into fixed-width hot rows and compact cold records, removes redundant per-entry offset tables, and shrinks full Germany shards (`de.idx`) from `672.8 MB` (`v3`) to `662.7 MB` (`v4`) while keeping `EntHot` fixed-width layout ready for bit-packing improvements (`#32`).
+- **Compact offline profiles & regional extracts (`--profile full|mobile|address`, `--state <names>`):** `--profile mobile` drops minor micro-POIs and optional tables while keeping every place, street, house number, navigation POI and reverse polyline (`de.idx` shrinks to `382.4 MB` / `365 MiB`). `--state` filters `--dump`, `--pbf` and `--txt` builds to single states or regions.
+- **Cross-platform embedded C-ABI (`--features ffi`, `src/ffi.rs`, `include/tachyon.h`):** Replaced Unix-only file/metadata calls with portable implementations (Linux, macOS, Windows, iOS, Android) and added a thread-safe C-ABI (`tachyon_open`, `tachyon_reload`, `tachyon_search`, `tachyon_reverse`, `tachyon_info`, `tachyon_string_free`, `tachyon_close`) for in-process offline search in mobile and desktop apps.
+- **40-language `u64` bitmask & global street abbreviations (`src/text.rs`):** Expanded `langs` from `u32` to `u64` (JSON-compatible with existing shards) and added Icelandic (`IS`), Albanian (`SQ`), Georgian (`KA`), Armenian (`HY`), Persian (`FA`), Thai (`TH`), Korean (`KO`), Filipino/Tagalog (`TL`, `Brgy.`), and Latin American abbreviations (`Diag.`, `Transv.`, `Mz.`).
+- **International postcode parsing, routing & scoring (`src/text.rs`, `src/search.rs`, `src/world.rs`):** Added `PostcodeMode` support for Canada (`K1A 0B1`), Ireland Eircode (`D02 X285` / `D6W H522`), Brazil (`01310-100`), Portugal (`1100-053`), Poland (`31-019`), and Czechia/Slovakia/Sweden (`110 00`, `111 22`), including positionless shard routing for embedded unambiguous postcodes.
+- **Opt-in zero-disk house-number interpolation (`?interpolate=1`, `--interpolate`):** Linearly interpolates missing numeric house numbers between nearest same-parity (fallback any-parity) neighbors in `NumData`, emitting `"interpolated":true` in GeoJSON `properties` (off by default, 0 bytes disk overhead, 0 % hot-path cost).
+- **Multilingual POI categories (`src/category.rs`):** Added build-time language-gated navigation POI synonyms across FR, ES, IT, NL, PL, RU, TR and PT alongside EN and DE.
+- **Parallel CLI & HTTP batch geocoding (`tachyon batch`, `POST /batch`, `src/batch.rs`, `src/serve.rs`):** Added multi-threaded CSV/TSV/stdin batch geocoder (`tachyon batch`) and DoS-hardened `POST /batch` endpoint (capped at 100 items / 64 KB body, strict `Content-Length` and method/smuggling guards).
+
+### Improved & Fixed
+- **Zero-alloc `Fc` lookups, AVX2 typo bit-packing & ARM64 NEON fix (`src/format.rs`, `src/scan.rs`, `src/search.rs`):** Zero-alloc front-coded lookups, explicit AVX2 `avx2_block_bits32`, critical ARM64 NEON empty-pairs guard for `--profile mobile` shards, single-sort `gather`, and `cls_cm` bitmask scoring (`expand -14.0%`, cold-expand RPS `+7.95%`, p99 `-10.66%`, reverse `8w/16c` peak `93,253 req/s`).
+
+### Verification
+- **Tests & Clippy:** `121/121` tests passing (60 unit + 61 integration), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy benchmarks (`idx-v3b/world`, 0 regressions):** `AT view-8` `1,358/1,437` (MRR `0.9568`), `DE view-8` `1,372/1,463` (MRR `0.9463`), `GR view-8` `1,150/1,232` (MRR `0.9538`).
+
 ## 0.1.29 (2026-12-12)
 
 Expanded built-in street-type abbreviation equivalence and soft street-kind matching to 32 languages across 80+ countries (Slavic, Turkic, Nordic, Baltic, Romance, Uralic, Greek, Arabic, Hebrew, and Southeast Asian), plus optional build-time custom synonyms via `--street-synonyms <file.tsv>` (`#45`). Works immediately on existing `v3` shards without rebuilding, with zero accuracy regressions and faster language-table dispatch (`O(popcount(langs))`). Thanks to @KozinV for the clear report.
