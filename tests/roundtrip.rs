@@ -3405,3 +3405,389 @@ fn http_server_hardening_rejects_smuggling_oversized_and_malformed_requests() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multilingual_street_abbreviations_legacy_shards_and_custom_synonyms() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-i45-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Simulate existing prebuilt shards built with `langs = 0` for PL, CZ, RU, KZ, UA:
+    //    effective_langs() must activate expand-to-full-OSM abbreviations with zero shard rebuild (#45).
+    {
+        let mut b = Builder::new("pl", 0);
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Kraków".into()],
+            cc: "pl".into(),
+            lon: 19.9449,
+            lat: 50.0647,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 1,
+            ..Default::default()
+        });
+        // Indexed with full "ulica"
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "pedestrian".into(),
+            names: vec!["ulica Floriańska".into()],
+            city: "Kraków".into(),
+            cc: "pl".into(),
+            lon: 19.9410,
+            lat: 50.0640,
+            importance: 0.35,
+            osm_type: b'W',
+            osm_id: 2,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "ulica Floriańska".into(),
+            housenumber: "1".into(),
+            city: "Kraków".into(),
+            cc: "pl".into(),
+            lon: 19.9411,
+            lat: 50.0641,
+            osm_type: b'N',
+            osm_id: 3,
+            ..Default::default()
+        });
+        // Indexed WITHOUT "ulica" (common in Polish/Czech OSM)
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Grodzka".into()],
+            city: "Kraków".into(),
+            cc: "pl".into(),
+            lon: 19.9380,
+            lat: 50.0590,
+            importance: 0.35,
+            osm_type: b'W',
+            osm_id: 4,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Grodzka".into(),
+            housenumber: "10".into(),
+            city: "Kraków".into(),
+            cc: "pl".into(),
+            lon: 19.9381,
+            lat: 50.0591,
+            osm_type: b'N',
+            osm_id: 5,
+            ..Default::default()
+        });
+        b.finish(&dir.join("pl.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("cz", 0);
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Praha".into()],
+            cc: "cz".into(),
+            lon: 14.4378,
+            lat: 50.0755,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 10,
+            ..Default::default()
+        });
+        // Indexed WITHOUT "ulice" (exact Czech OSM convention: "Na Příkopě")
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "pedestrian".into(),
+            names: vec!["Na Příkopě".into()],
+            city: "Praha".into(),
+            cc: "cz".into(),
+            lon: 14.4260,
+            lat: 50.0850,
+            importance: 0.4,
+            osm_type: b'W',
+            osm_id: 11,
+            ..Default::default()
+        });
+        b.finish(&dir.join("cz.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("ru", 0);
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Москва".into()],
+            cc: "ru".into(),
+            lon: 37.6173,
+            lat: 55.7558,
+            importance: 0.9,
+            osm_type: b'R',
+            osm_id: 20,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Садовая улица".into()],
+            city: "Москва".into(),
+            cc: "ru".into(),
+            lon: 37.6200,
+            lat: 55.7700,
+            importance: 0.35,
+            osm_type: b'W',
+            osm_id: 21,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Садовая улица".into(),
+            housenumber: "5".into(),
+            city: "Москва".into(),
+            cc: "ru".into(),
+            lon: 37.6201,
+            lat: 55.7701,
+            osm_type: b'N',
+            osm_id: 22,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Озёрный переулок".into()],
+            city: "Москва".into(),
+            cc: "ru".into(),
+            lon: 37.6300,
+            lat: 55.7600,
+            importance: 0.30,
+            osm_type: b'W',
+            osm_id: 23,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "primary".into(),
+            names: vec!["Ленинский проспект".into()],
+            city: "Москва".into(),
+            cc: "ru".into(),
+            lon: 37.5800,
+            lat: 55.7000,
+            importance: 0.45,
+            osm_type: b'W',
+            osm_id: 24,
+            ..Default::default()
+        });
+        b.finish(&dir.join("ru.idx"), "test").unwrap();
+    }
+    {
+        let mut b = Builder::new("kz", 0);
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Алматы".into()],
+            cc: "kz".into(),
+            lon: 76.8897,
+            lat: 43.2389,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 30,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "primary".into(),
+            names: vec!["Абай көшесі".into()],
+            city: "Алматы".into(),
+            cc: "kz".into(),
+            lon: 76.9200,
+            lat: 43.2400,
+            importance: 0.4,
+            osm_type: b'W',
+            osm_id: 31,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Абай көшесі".into(),
+            housenumber: "15".into(),
+            city: "Алматы".into(),
+            cc: "kz".into(),
+            lon: 76.9201,
+            lat: 43.2401,
+            osm_type: b'N',
+            osm_id: 32,
+            ..Default::default()
+        });
+        b.finish(&dir.join("kz.idx"), "test").unwrap();
+    }
+
+    // 2. Additional world languages on legacy `langs = 0` shards: Hungarian, Greek, Indonesian, Arabic, Hebrew, Lithuanian, Turkish
+    for (cc, city, street, hnr, lon, lat) in [
+        ("hu", "Budapest", "Andrássy út", "12", 19.0630, 47.5060),
+        ("hu", "Budapest", "Váci utca", "20", 19.0520, 47.4930),
+        ("gr", "Αθήνα", "Λεωφόρος Κηφισίας", "44", 23.7700, 38.0000),
+        ("id", "Jakarta", "Jalan Sudirman", "10", 106.8220, -6.2088),
+        ("eg", "القاهرة", "شارع التحرير", "7", 31.2357, 30.0444),
+        ("il", "תל אביב", "רחוב דיזנגוף", "50", 34.7740, 32.0780),
+        ("lt", "Vilnius", "Vilniaus gatvė", "8", 25.2797, 54.6872),
+        ("tr", "İstanbul", "İstiklal Caddesi", "99", 28.9784, 41.0335),
+    ] {
+        // group both HU streets into one shard
+        if cc == "hu" && street == "Váci utca" {
+            continue;
+        }
+        let mut b = Builder::new(cc, 0);
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec![city.into()],
+            cc: cc.into(),
+            lon,
+            lat,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 100,
+            ..Default::default()
+        });
+        let streets: Vec<(&str, &str)> = if cc == "hu" {
+            vec![("Andrássy út", "12"), ("Váci utca", "20")]
+        } else {
+            vec![(street, hnr)]
+        };
+        for (idx, (st, hn)) in streets.into_iter().enumerate() {
+            b.add(&Place {
+                kind: Kind::Street,
+                key: "highway".into(),
+                value: "primary".into(),
+                names: vec![st.into()],
+                city: city.into(),
+                cc: cc.into(),
+                lon: lon + idx as f64 * 0.002,
+                lat,
+                importance: 0.4,
+                osm_type: b'W',
+                osm_id: 200 + idx as u64,
+                ..Default::default()
+            });
+            b.add(&Place {
+                kind: Kind::House,
+                key: "place".into(),
+                value: "house".into(),
+                street: st.into(),
+                housenumber: hn.into(),
+                city: city.into(),
+                cc: cc.into(),
+                lon: lon + idx as f64 * 0.002 + 0.0001,
+                lat: lat + 0.0001,
+                osm_type: b'N',
+                osm_id: 300 + idx as u64,
+                ..Default::default()
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    // 3. Custom build-time `--street-synonyms` TSV (e.g. Georgian custom shorthand "k." -> "kucha")
+    let syn_path = dir.join("synonyms.tsv");
+    std::fs::write(&syn_path, "# custom synonyms\nge\tquch.\tqucha\n").unwrap();
+    let syn_map = text::load_synonyms(&syn_path).unwrap();
+    {
+        let mut b = Builder::new("ge", text::country_langs("ge"));
+        b.synonyms = text::synonyms_for_cc(&syn_map, "ge");
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Tbilisi".into()],
+            cc: "ge".into(),
+            lon: 44.8271,
+            lat: 41.7151,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 40,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "primary".into(),
+            names: vec!["Rustaveli Qucha".into()],
+            city: "Tbilisi".into(),
+            cc: "ge".into(),
+            lon: 44.8000,
+            lat: 41.7000,
+            importance: 0.4,
+            osm_type: b'W',
+            osm_id: 41,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "Rustaveli Qucha".into(),
+            housenumber: "22".into(),
+            city: "Tbilisi".into(),
+            cc: "ge".into(),
+            lon: 44.8001,
+            lat: 41.7001,
+            osm_type: b'N',
+            osm_id: 42,
+            ..Default::default()
+        });
+        b.finish(&dir.join("ge.idx"), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    let check = |q: &str, want_name: &str, want_hnr: Option<&str>| {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let json = w.photon_json(&hits, "");
+        assert!(!hits.is_empty(), "query {q:?} returned no hits");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let props = &v["features"][0]["properties"];
+        let got_name = props["street"].as_str().or_else(|| props["name"].as_str()).unwrap_or("");
+        assert_eq!(got_name, want_name, "query {q:?} -> {json}");
+        if let Some(hnr) = want_hnr {
+            assert_eq!(props["housenumber"].as_str(), Some(hnr), "query {q:?} -> {json}");
+        }
+    };
+
+    check("Kraków, ul. Floriańska 1", "ulica Floriańska", Some("1"));
+    check("Kraków, ul. Grodzka 10", "Grodzka", Some("10"));
+    check("Praha, ul. Na Příkopě", "Na Příkopě", None);
+    check("Москва, ул. Садовая, 5", "Садовая улица", Some("5"));
+    check("Озёрный пер.", "Озёрный переулок", None);
+    check("Москва, пр-т Ленинский", "Ленинский проспект", None);
+    check("Алматы, Абай көш., 15", "Абай көшесі", Some("15"));
+    check("Budapest, Váci u. 20", "Váci utca", Some("20"));
+    check("Αθήνα, Λεωφ. Κηφισίας 44", "Λεωφόρος Κηφισίας", Some("44"));
+    check("Jakarta, Jl. Sudirman 10", "Jalan Sudirman", Some("10"));
+    check("القاهرة، ش. التحرير 7", "شارع التحرير", Some("7"));
+    check("תל אביב, רח' דיזנגוף 50", "רחוב דיזנגוף", Some("50"));
+    check("Vilnius, Vilniaus g. 8", "Vilniaus gatvė", Some("8"));
+    check("İstanbul, İstiklal Cad. 99", "İstiklal Caddesi", Some("99"));
+    check("Tbilisi, Rustaveli quch. 22", "Rustaveli Qucha", Some("22"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

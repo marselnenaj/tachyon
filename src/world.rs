@@ -345,17 +345,10 @@ impl World {
         let g = &self.shards[w];
         let dict = g.dict();
         let qwords = search::words_of(&p.q, 0);
-        const ALL_LANGS: u32 = crate::text::DE
-            | crate::text::EN
-            | crate::text::FR
-            | crate::text::NL
-            | crate::text::ES
-            | crate::text::IT
-            | crate::text::PT;
-        let has_non_kind = qwords.iter().any(|w| !crate::text::is_street_kind(w, ALL_LANGS));
+        let has_non_kind = qwords.iter().any(|w| !crate::text::is_street_kind(w, crate::text::ALL_LANGS));
         let mut by_cc: Vec<(u32, u32, u32)> = Vec::new(); // (cc_str_id, word_mask, best_rank)
         for (wi, word) in qwords.iter().enumerate().take(32) {
-            if has_non_kind && crate::text::is_street_kind(word, ALL_LANGS) {
+            if has_non_kind && crate::text::is_street_kind(word, crate::text::ALL_LANGS) {
                 continue;
             }
             if let Some(t) = dict.find(word) {
@@ -615,29 +608,35 @@ impl World {
                     continue;
                 }
             }
-            let words = if s.meta.cc == "nl" {
+            let langs = s.effective_langs();
+            let raw_words = if s.meta.cc == "nl" {
                 let parsed = search::parse_of(&p.q, true);
-                let w = search::words_of(&parsed.text, s.meta.langs);
-                if w.is_empty() { search::words_of(&p.q, s.meta.langs) } else { w }
+                let w = search::words_of(&parsed.text, langs);
+                if w.is_empty() { search::words_of(&p.q, langs) } else { w }
             } else {
-                search::words_of(&p.q, s.meta.langs)
+                search::words_of(&p.q, langs)
             };
+            let syn = &s.meta.synonyms;
+            let words: Vec<&str> = raw_words.iter().map(|w| crate::text::synonym_of(w.as_str(), syn)).collect();
             let n = words.len();
             // Skip house numbers when the query also has text words; for numeric-only queries (e.g. postcode
             // prefixes like "949" or "800"), check the shard's dictionary so only shards that index them are asked.
             let skip_digits = words.iter().any(|w| !w.as_bytes()[0].is_ascii_digit());
+            let is_kind = |w: &str| crate::text::is_street_kind(w, langs) || s.is_custom_synonym_target(w);
+            let skip_kind = n >= 2 && words.iter().any(|w| !w.as_bytes()[0].is_ascii_digit() && !is_kind(w));
             let may_have = words.iter().enumerate().all(|(k, w)| {
                 (skip_digits && w.as_bytes()[0].is_ascii_digit())
+                    || (skip_kind && is_kind(w))
                     || if k + 1 == n {
                         s.may_have_prefix(w)
                     } else {
                         s.may_have_word(w)
                     }
                     || (n >= 2
-                        && crate::text::split_suffix(w, s.meta.langs).is_some_and(|(st, sf)| {
+                        && crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
-                    || crate::text::directional_alt(w, s.meta.langs).is_some_and(|alt| s.may_have_word(alt))
+                    || crate::text::directional_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
             });
             if !may_have {
                 continue;
@@ -672,7 +671,7 @@ impl World {
                     continue;
                 }
                 if n >= 2 {
-                    if let Some((st, sf)) = crate::text::split_suffix(w, s.meta.langs) {
+                    if let Some((st, sf)) = crate::text::split_suffix(w, langs) {
                         if let Some(st_id) = dict.find(st) {
                             let sf_ok = if k + 1 == n {
                                 let (a, b) = dict.prefix_range(sf);
@@ -687,8 +686,11 @@ impl World {
                         }
                     }
                 }
-                if let Some(alt_id) = crate::text::directional_alt(w, s.meta.langs).and_then(|alt| dict.find(alt)) {
+                if let Some(alt_id) = crate::text::directional_alt(w, langs).and_then(|alt| dict.find(alt)) {
                     score_range(alt_id, alt_id + 1);
+                    continue;
+                }
+                if skip_kind && is_kind(w) {
                     continue;
                 }
                 all = false;

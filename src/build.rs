@@ -189,6 +189,8 @@ pub struct Builder {
     pub sources: Vec<String>,
     pub data_date: String,
     pub countries: BTreeMap<String, BTreeMap<String, String>>,
+    /// optional custom `(abbr, canonical)` street-type synonyms stored in `Meta.synonyms` and applied on build+query
+    pub synonyms: Vec<(String, String)>,
     pub stats: Stats,
     /// texts, keys, place tuples and classes, numbered in the order places come in
     n: Numbers,
@@ -701,6 +703,7 @@ impl Builder {
             sources: Vec::new(),
             data_date: String::new(),
             countries: BTreeMap::new(),
+            synonyms: Vec::new(),
             stats: Stats::default(),
             n: Numbers::new(langs),
             adm_seen: Vec::new(),
@@ -1119,6 +1122,13 @@ impl Builder {
         self.m.street_at = FxMap::default();
         self.m.by_name = FxMap::default();
         let langs = self.langs;
+        let mut synonyms = self.synonyms.clone();
+        if !synonyms.is_empty() {
+            synonyms.sort_by(|a, b| a.0.cmp(&b.0));
+            synonyms.dedup_by(|a, b| a.0 == b.0);
+            synonyms.truncate(text::MAX_SYNONYMS);
+        }
+        let synonyms_ref = &synonyms;
         let strs = &self.n.strs;
         let classes = &self.n.classes;
 
@@ -1177,7 +1187,7 @@ impl Builder {
         let mut counts: Vec<[u8; 4]> = Vec::with_capacity(n);
         let mut joined: Vec<bool> = Vec::with_capacity(n);
         for block in drafts.chunks(1 << 16) {
-            let parts = on_threads(block, par, |d| entry_words(d, strs, langs));
+            let parts = on_threads(block, par, |d| entry_words(d, strs, langs, synonyms_ref));
             let items: Vec<&EntryWords> = parts.iter().flatten().collect();
             let ids = words.ids(&items.iter().map(|e| (&e.texts[..], &e.hash[..])).collect::<Vec<_>>());
             let mut at = 0;
@@ -1314,6 +1324,7 @@ impl Builder {
             bbox: [x0 as f64 / 1e5, y0 as f64 / 1e5, x1 as f64 / 1e5, y1 as f64 / 1e5],
             origin: [x0, y0],
             countries: self.countries.clone(),
+            synonyms,
         };
         let tmp = out.with_extension("part");
         let mut w = Writer::create(&tmp)?;
@@ -2131,7 +2142,7 @@ struct EntryWords {
 }
 
 /// An entry's words. Pure, so it runs on any thread.
-fn entry_words(d: &Draft, strs: &Interner, langs: u32) -> EntryWords {
+fn entry_words(d: &Draft, strs: &Interner, langs: u32, synonyms: &[(String, String)]) -> EntryWords {
     let mut texts: Vec<String> = Vec::new();
     let id = local_id;
     let push = |t: u32, list: &mut Vec<u32>, cap: usize| {
@@ -2141,7 +2152,8 @@ fn entry_words(d: &Draft, strs: &Interner, langs: u32) -> EntryWords {
     };
     let plain = |w: &str| w.is_ascii() || !text::words(w, 0).iter().any(|x| x != w);
     let (mut nn, mut xx, mut cc): (Vec<u32>, Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new(), Vec::new());
-    let disp = text::words(strs.get(d.names[0]), langs);
+    let mut disp = text::words(strs.get(d.names[0]), langs);
+    text::apply_synonyms(&mut disp, synonyms);
     for w in &disp {
         push(id(&mut texts, w), &mut nn, 40);
     }
@@ -2151,7 +2163,8 @@ fn entry_words(d: &Draft, strs: &Interner, langs: u32) -> EntryWords {
         push(id(&mut texts, &disp.concat()), &mut xx, 24);
     }
     for name in &d.names[1..] {
-        let ws = text::words(strs.get(*name), langs);
+        let mut ws = text::words(strs.get(*name), langs);
+        text::apply_synonyms(&mut ws, synonyms);
         for w in &ws {
             push(id(&mut texts, w), &mut nn, 40);
         }
@@ -2175,7 +2188,9 @@ fn entry_words(d: &Draft, strs: &Interner, langs: u32) -> EntryWords {
     }
     // a named object's street: "Billa Mariahilfer Straße"
     if d.street != 0 {
-        for w in text::words(strs.get(d.street), langs) {
+        let mut sw = text::words(strs.get(d.street), langs);
+        text::apply_synonyms(&mut sw, synonyms);
+        for w in sw {
             let t = id(&mut texts, &w);
             if !nn.contains(&t) && !xx.contains(&t) {
                 push(t, &mut cc, 8);

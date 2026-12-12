@@ -15,6 +15,39 @@ pub const NL: u32 = 8;
 pub const ES: u32 = 16;
 pub const PT: u32 = 32;
 pub const IT: u32 = 64;
+pub const PL: u32 = 128;
+pub const CS: u32 = 256;
+pub const SK: u32 = 512;
+pub const RU: u32 = 1024;
+pub const UK: u32 = 2048;
+pub const KK: u32 = 4096;
+pub const TR: u32 = 8192;
+pub const BG: u32 = 16384;
+pub const YU: u32 = 32768;
+pub const RO: u32 = 1 << 16;
+pub const HU: u32 = 1 << 17;
+pub const EL: u32 = 1 << 18;
+pub const SV: u32 = 1 << 19;
+pub const NO: u32 = 1 << 20;
+pub const DA: u32 = 1 << 21;
+pub const FI: u32 = 1 << 22;
+pub const LT: u32 = 1 << 23;
+pub const LV: u32 = 1 << 24;
+pub const ET: u32 = 1 << 25;
+pub const ID: u32 = 1 << 26;
+pub const VI: u32 = 1 << 27;
+pub const AR: u32 = 1 << 28;
+pub const HE: u32 = 1 << 29;
+pub const UZ: u32 = 1 << 30;
+pub const AZ: u32 = 1 << 31;
+
+/// Languages whose built-in rules strictly expand abbreviations to full OSM words (never shortening or
+/// altering full words), so they can safely be activated at query time on existing shards built with `langs = 0`.
+pub const EXPAND_ONLY_LANGS: u32 =
+    PL | CS | SK | RU | UK | KK | TR | BG | YU | RO | HU | EL | SV | NO | DA | FI | LT | LV | ET | ID | VI | AR | HE | UZ | AZ;
+
+/// All built-in language flags combined.
+pub const ALL_LANGS: u32 = DE | EN | FR | NL | ES | PT | IT | EXPAND_ONLY_LANGS;
 
 /// The language rules a country's shard turns on.
 pub fn country_langs(cc: &str) -> u32 {
@@ -31,6 +64,32 @@ pub fn country_langs(cc: &str) -> u32 {
         | "cu" => ES,
         "pt" | "br" | "ao" | "mz" => PT,
         "it" | "sm" | "va" => IT,
+        "pl" => PL,
+        "cz" => CS,
+        "sk" => SK,
+        "ru" | "by" | "kg" | "tj" => RU,
+        "ua" => UK,
+        "kz" => KK | RU,
+        "tr" => TR,
+        "bg" => BG,
+        "rs" | "hr" | "ba" | "me" | "si" | "mk" => YU,
+        "ro" | "md" => RO,
+        "hu" => HU,
+        "gr" => EL,
+        "cy" => EL | TR,
+        "se" => SV,
+        "no" => NO,
+        "dk" | "fo" | "gl" => DA,
+        "fi" => FI | SV,
+        "lt" => LT,
+        "lv" => LV,
+        "ee" => ET,
+        "id" | "my" | "bn" => ID,
+        "vn" => VI,
+        "sa" | "ae" | "eg" | "ma" | "dz" | "tn" | "jo" | "lb" | "iq" | "kw" | "qa" | "bh" | "om" | "ye" | "sy" | "ly" | "ps" | "sd" => AR,
+        "il" => HE | AR,
+        "uz" => UZ | RU,
+        "az" => AZ,
         _ => 0,
     }
 }
@@ -185,15 +244,42 @@ pub const DIR_EN: &[(&str, &str)] = &[
 ];
 
 pub fn directional_alt(w: &str, langs: u32) -> Option<&'static str> {
-    if langs & EN == 0 || w.len() > 9 {
+    if langs == 0 || w.len() > 14 {
         return None;
     }
-    for &(short, long) in DIR_EN {
-        if w == short {
-            return Some(long);
+    if langs & EN != 0 && w.len() <= 9 {
+        for &(short, long) in DIR_EN {
+            if w == short {
+                return Some(long);
+            }
+            if w == long {
+                return Some(short);
+            }
         }
-        if w == long {
-            return Some(short);
+    }
+    // Countries where OSM itself mixes abbreviated ("Jl.", "g.") and full ("Jalan", "gatvė") street types:
+    // expand bidirectionally at query time so both forms match on existing shards without rebuilding.
+    if langs & ID != 0 {
+        for &(short, long) in &[("jl", "jalan"), ("jln", "jalan"), ("gg", "gang"), ("lrg", "lorong")] {
+            if w == short {
+                return Some(long);
+            }
+            if w == long && short == "jl" {
+                return Some("jl");
+            }
+            if w == long && short != "jln" {
+                return Some(short);
+            }
+        }
+    }
+    if langs & LT != 0 {
+        for &(short, long) in &[("g", "gatve"), ("pr", "prospektas"), ("al", "aleja"), ("pl", "plentas")] {
+            if w == short {
+                return Some(long);
+            }
+            if w == long {
+                return Some(short);
+            }
         }
     }
     None
@@ -207,27 +293,267 @@ const ABBR_FR: &[(&str, &str)] = &[
     ("place", "pl"),
     ("docteur", "dr"),
     ("general", "gal"),
+    // Expanded to full OSM form so existing shards work without rebuilding
+    ("fg", "faubourg"),
+    ("imp", "impasse"),
+    ("ch", "chemin"),
+    ("rte", "route"),
 ];
-const ABBR_NL: &[(&str, &str)] = &[("str", "straat"), ("st", "sint"), ("dr", "dokter")];
+const ABBR_NL: &[(&str, &str)] = &[
+    ("str", "straat"),
+    ("st", "sint"),
+    ("dr", "dokter"),
+    // Expanded to full OSM form so existing shards work without rebuilding
+    ("ln", "laan"),
+    ("pl", "plein"),
+    ("gr", "gracht"),
+    ("wg", "weg"),
+    ("kd", "kade"),
+];
 const ABBR_ES: &[(&str, &str)] = &[
     ("avenida", "av"),
     ("avda", "av"),
     ("doctor", "dr"),
     ("santa", "sta"),
     // Expanded to full OSM form so existing v3 shards work without rebuilding
+    ("cl", "calle"),
+    ("cra", "carrera"),
+    ("crr", "carrera"),
+    ("pza", "plaza"),
+    ("plz", "plaza"),
     ("pje", "pasaje"),
     ("psje", "pasaje"),
+    ("cam", "camino"),
+    ("rbla", "rambla"),
+    ("glta", "glorieta"),
+    ("ctra", "carretera"),
+    ("urb", "urbanizacion"),
     ("gral", "general"),
     ("pdte", "presidente"),
 ];
-const ABBR_PT: &[(&str, &str)] = &[("avenida", "av"), ("doutor", "dr"), ("rua", "r"), ("santa", "sta")];
-const ABBR_IT: &[(&str, &str)] = &[("piazza", "pza"), ("santa", "sta"), ("dottor", "dr")];
+const ABBR_PT: &[(&str, &str)] = &[
+    ("avenida", "av"),
+    ("doutor", "dr"),
+    ("rua", "r"),
+    ("santa", "sta"),
+    ("tv", "travessa"),
+    ("trav", "travessa"),
+    ("estr", "estrada"),
+    ("al", "alameda"),
+    ("pc", "praca"),
+    ("pca", "praca"),
+    ("lgo", "largo"),
+    ("rod", "rodovia"),
+];
+const ABBR_IT: &[(&str, &str)] = &[
+    ("piazza", "pza"),
+    ("pzz", "pza"),
+    ("santa", "sta"),
+    ("dottor", "dr"),
+    ("vle", "viale"),
+    ("cso", "corso"),
+    ("lgo", "largo"),
+    ("ple", "piazzale"),
+    ("vic", "vicolo"),
+    ("str", "strada"),
+];
+// Expanded strictly to full folded OSM forms so existing shards with `langs = 0` work without rebuilding (#45).
+const ABBR_PL: &[(&str, &str)] = &[
+    ("ul", "ulica"),
+    ("al", "aleja"),
+    ("pl", "plac"),
+    ("os", "osiedle"),
+    ("bulw", "bulwar"),
+    ("skw", "skwer"),
+    ("wyb", "wybrzeze"),
+    ("gen", "generala"),
+    ("ks", "ksiedza"),
+    ("sw", "swietego"),
+];
+const ABBR_CS: &[(&str, &str)] = &[
+    ("ul", "ulice"),
+    ("nam", "namesti"),
+    ("tr", "trida"),
+    ("nabr", "nabrezi"),
+    ("sidl", "sidliste"),
+];
+const ABBR_SK: &[(&str, &str)] = &[
+    ("ul", "ulica"),
+    ("nam", "namestie"),
+    ("tr", "trieda"),
+    ("nabr", "nabrezie"),
+    ("sidl", "sidlisko"),
+];
+const ABBR_RU: &[(&str, &str)] = &[
+    ("ул", "улица"),
+    ("пер", "переулок"),
+    ("пр", "проспект"),
+    ("просп", "проспект"),
+    ("прт", "проспект"),
+    ("наб", "набережная"),
+    ("бул", "бульвар"),
+    ("бр", "бульвар"),
+    ("пл", "площадь"),
+    ("ш", "шоссе"),
+    ("шос", "шоссе"),
+    ("туп", "тупик"),
+    ("прд", "проезд"),
+    ("прзд", "проезд"),
+    ("ал", "аллея"),
+    ("кв", "квартал"),
+    ("квл", "квартал"),
+    ("мкр", "микрораион"),
+    ("мкрн", "микрораион"),
+];
+const ABBR_UK: &[(&str, &str)] = &[
+    ("вул", "вулиця"),
+    ("ул", "вулиця"),
+    ("пров", "провулок"),
+    ("пер", "провулок"),
+    ("пр", "проспект"),
+    ("просп", "проспект"),
+    ("наб", "набережна"),
+    ("бул", "бульвар"),
+    ("пл", "площа"),
+    ("ш", "шосе"),
+    ("туп", "тупик"),
+];
+const ABBR_KK: &[(&str, &str)] = &[
+    ("көш", "көшесі"),
+    ("кош", "көшесі"),
+    ("даңғ", "даңғылы"),
+    ("данг", "даңғылы"),
+    ("орам", "орамы"),
+    ("шағ", "шағынауданы"),
+    ("тұи", "тұиығы"),
+];
+const ABBR_TR: &[(&str, &str)] = &[
+    ("cad", "caddesi"),
+    ("cd", "caddesi"),
+    ("sok", "sokak"),
+    ("sk", "sokak"),
+    ("blv", "bulvari"),
+    ("bulv", "bulvari"),
+    ("mah", "mahallesi"),
+    ("mh", "mahallesi"),
+];
+const ABBR_BG: &[(&str, &str)] = &[
+    ("ул", "улица"),
+    ("бул", "булевард"),
+    ("пл", "площад"),
+];
+const ABBR_YU: &[(&str, &str)] = &[
+    ("ul", "ulica"),
+    ("bul", "bulevar"),
+    ("ул", "улица"),
+    ("бул", "булевар"),
+];
+const ABBR_RO: &[(&str, &str)] = &[
+    ("str", "strada"),
+    ("bd", "bulevardul"),
+    ("bvd", "bulevardul"),
+    ("blvd", "bulevardul"),
+    ("sos", "soseaua"),
+    ("cal", "calea"),
+    ("al", "aleea"),
+    ("pta", "piata"),
+    ("intr", "intrarea"),
+    ("spl", "splaiul"),
+];
+const ABBR_HU: &[(&str, &str)] = &[
+    ("u", "utca"),
+    ("krt", "korut"),
+    ("rkp", "rakpart"),
+    ("sgt", "sugarut"),
+    ("stny", "setany"),
+    ("ltp", "lakotelep"),
+];
+const ABBR_EL: &[(&str, &str)] = &[
+    ("λεωφ", "λεωφοροσ"),
+    ("πλ", "πλατεια"),
+    ("οδ", "οδοσ"),
+    ("παρ", "παροδοσ"),
+    ("leof", "leoforos"),
+];
+const ABBR_SV: &[(&str, &str)] = &[
+    ("gt", "gatan"),
+    ("vg", "vagen"),
+    ("pl", "platsen"),
+    ("gr", "grand"),
+];
+const ABBR_NO: &[(&str, &str)] = &[
+    ("gt", "gata"),
+    ("vn", "veien"),
+    ("pl", "plass"),
+];
+const ABBR_DA: &[(&str, &str)] = &[
+    ("gd", "gade"),
+    ("blvd", "boulevard"),
+    ("pl", "plads"),
+];
+const ABBR_FI: &[(&str, &str)] = &[
+    ("kt", "katu"),
+    ("pk", "polku"),
+    ("kj", "kuja"),
+    ("rn", "ranta"),
+];
+const ABBR_LT: &[(&str, &str)] = &[
+    ("aik", "aikste"),
+    ("skg", "skersgatvis"),
+];
+const ABBR_LV: &[(&str, &str)] = &[
+    ("iel", "iela"),
+    ("bulv", "bulvaris"),
+    ("pr", "prospekts"),
+    ("gat", "gatve"),
+    ("lauk", "laukums"),
+    ("al", "aleja"),
+];
+const ABBR_ET: &[(&str, &str)] = &[
+    ("tn", "tanav"),
+    ("mnt", "maantee"),
+    ("pst", "puiestee"),
+    ("pl", "plats"),
+];
+const ABBR_ID: &[(&str, &str)] = &[
+    ("psn", "persiaran"),
+    ("lbh", "lebuh"),
+    ("lbr", "lebuhraya"),
+    ("kp", "kampung"),
+    ("kg", "kampung"),
+];
+const ABBR_VI: &[(&str, &str)] = &[("dg", "duong")];
+const ABBR_AR: &[(&str, &str)] = &[("ش", "شارع"), ("ط", "طريق")];
+const ABBR_HE: &[(&str, &str)] = &[("רח", "רחוב"), ("שד", "שדרות"), ("דר", "דרך"), ("ככר", "כיכר")];
+const ABBR_UZ: &[(&str, &str)] = &[
+    ("koch", "kochasi"),
+    ("kuch", "kochasi"),
+    ("кўч", "кўчаси"),
+    ("куч", "кўчаси"),
+];
+const ABBR_AZ: &[(&str, &str)] = &[
+    ("kuc", "kucesi"),
+    ("pr", "prospekti"),
+    ("dong", "dongesi"),
+    ("meyd", "meydani"),
+];
 
-fn tables(langs: u32) -> impl Iterator<Item = &'static [(&'static str, &'static str)]> {
-    [(DE, ABBR_DE), (EN, ABBR_EN), (FR, ABBR_FR), (NL, ABBR_NL), (ES, ABBR_ES), (PT, ABBR_PT), (IT, ABBR_IT)]
-        .into_iter()
-        .filter(move |(l, _)| langs & l != 0)
-        .map(|(_, t)| t)
+const ABBR_TABLES: [&[(&str, &str)]; 32] = [
+    ABBR_DE, ABBR_EN, ABBR_FR, ABBR_NL, ABBR_ES, ABBR_PT, ABBR_IT, ABBR_PL, ABBR_CS, ABBR_SK, ABBR_RU, ABBR_UK, ABBR_KK, ABBR_TR, ABBR_BG,
+    ABBR_YU, ABBR_RO, ABBR_HU, ABBR_EL, ABBR_SV, ABBR_NO, ABBR_DA, ABBR_FI, ABBR_LT, ABBR_LV, ABBR_ET, ABBR_ID, ABBR_VI, ABBR_AR, ABBR_HE,
+    ABBR_UZ, ABBR_AZ,
+];
+
+/// Calls `f` for each abbreviation table enabled in `langs` in O(popcount(langs)) steps.
+#[inline(always)]
+fn for_each_abbr_table(mut langs: u32, mut f: impl FnMut(&'static [(&'static str, &'static str)]) -> bool) {
+    while langs != 0 {
+        let idx = langs.trailing_zeros() as usize;
+        langs &= langs - 1;
+        if !f(ABBR_TABLES[idx]) {
+            return;
+        }
+    }
 }
 
 /// "oe" written for "ö": both sides the same way, so Schoenbrunn, Schönbrunn and Schonbrunn are one word.
@@ -240,17 +566,25 @@ fn umlaut(w: &str) -> String {
 
 /// A folded word as the index keeps it.
 pub fn canon(w: &str, langs: u32) -> String {
-    for t in tables(langs) {
-        if let Some((_, to)) = t.iter().find(|(from, _)| *from == w) {
+    if langs != 0 {
+        let mut hit: Option<&'static str> = None;
+        for_each_abbr_table(langs, |t| {
+            if let Some((_, to)) = t.iter().find(|(from, _)| *from == w) {
+                hit = Some(*to);
+                return false;
+            }
+            true
+        });
+        if let Some(to) = hit {
             return if langs & DE != 0 { umlaut(to) } else { to.to_string() };
         }
-    }
-    if langs & DE != 0 {
-        // "Hauptstr" is "Hauptstraße"
-        if w.len() > 5 && w.ends_with("str") {
-            return umlaut(&format!("{w}asse"));
+        if langs & DE != 0 {
+            // "Hauptstr" is "Hauptstraße"
+            if w.len() > 5 && w.ends_with("str") {
+                return umlaut(&format!("{w}asse"));
+            }
+            return umlaut(w);
         }
-        return umlaut(w);
     }
     w.to_string()
 }
@@ -259,16 +593,17 @@ pub fn canon(w: &str, langs: u32) -> String {
 /// "street", which the index keeps as "st").
 pub fn prefix_alts(w: &str, langs: u32) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if w.len() < 2 {
+    if langs == 0 || w.len() < 2 {
         return out;
     }
-    for t in tables(langs) {
+    for_each_abbr_table(langs, |t| {
         for (from, to) in t {
             if from.len() > w.len() && from.starts_with(w) && !to.starts_with(w) && !out.contains(to) {
                 out.push(*to);
             }
         }
-    }
+        true
+    });
     if langs & EN != 0 {
         for &(short, long) in DIR_EN {
             if long.len() > w.len() && long.starts_with(w) && !short.starts_with(w) && !out.contains(&short) {
@@ -279,10 +614,41 @@ pub fn prefix_alts(w: &str, langs: u32) -> Vec<&'static str> {
     out
 }
 
+/// Rewrites standalone Cyrillic hyphenated street abbreviations (`пр-т`, `б-р`, `пр-д`) before `fold`
+/// splits on `-`, so no stray 1-letter suffix token (`т`, `р`, `д`) is left behind.
+fn normalize_cyrillic_hyphen_abbr(t: &str) -> String {
+    let mut out = String::with_capacity(t.len() + 16);
+    for (i, part) in t.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let clean = part.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        let lower = clean.to_lowercase();
+        let repl = match lower.as_str() {
+            "пр-т" => Some("проспект"),
+            "б-р" => Some("бульвар"),
+            "пр-д" => Some("проезд"),
+            _ => None,
+        };
+        if let Some(r) = repl {
+            out.push_str(r);
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 /// The words of a name or a query, in the index's form.
 pub fn words(t: &str, langs: u32) -> Vec<String> {
     // (full-width digits, dashes between digits, and Japanese block numbers written in kanji)
-    let folded = if t.is_ascii() { fold(t) } else { fold(&normalize_numbers(t)) };
+    let folded = if t.is_ascii() {
+        fold(t)
+    } else if langs & (RU | UK | KK | BG) != 0 && t.contains('-') {
+        fold(&normalize_numbers(&normalize_cyrillic_hyphen_abbr(t)))
+    } else {
+        fold(&normalize_numbers(t))
+    };
     let mut out = Vec::new();
     for w in folded.split(' ').filter(|w| !w.is_empty()) {
         if w.is_ascii() || !w.chars().any(is_ngram_script) {
@@ -951,31 +1317,153 @@ const STREET_KIND_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "k
 const STREET_KIND_EN: &[&str] = &[
     "st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy",
 ];
-const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage"];
+const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage", "faubourg"];
 const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
 const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
+const STREET_KIND_PL: &[&str] = &[
+    "ulica", "aleja", "aleje", "plac", "osiedle", "rynek", "bulwar", "skwer", "rondo", "droga", "szosa", "wybrzeze", "trakt", "pasaz",
+];
+const STREET_KIND_CS: &[&str] = &["ulice", "namesti", "trida", "nabrezi", "sidliste", "cesta", "alej", "sad", "sady", "pasaz"];
+const STREET_KIND_SK: &[&str] = &["ulica", "namestie", "trieda", "nabrezie", "sidlisko", "cesta", "alej"];
+const STREET_KIND_RU: &[&str] = &[
+    "улица", "переулок", "проспект", "набережная", "бульвар", "площадь", "шоссе", "тупик", "проезд", "аллея", "тракт", "линия", "вал", "спуск",
+];
+const STREET_KIND_UK: &[&str] = &[
+    "вулиця", "провулок", "проспект", "набережна", "бульвар", "площа", "шосе", "тупик", "проізд", "алея", "узвіз", "маидан",
+];
+const STREET_KIND_KK: &[&str] = &["көшесі", "даңғылы", "орамы", "алаңы", "тасжолы", "жолы", "тұиығы"];
+const STREET_KIND_TR: &[&str] = &["caddesi", "cadde", "sokak", "sokagi", "bulvari", "bulvar", "meydani", "yolu"];
+const STREET_KIND_BG: &[&str] = &["улица", "булевард", "площад"];
+const STREET_KIND_YU: &[&str] = &["ulica", "bulevar", "trg", "cesta", "улица", "булевар"];
+const STREET_KIND_RO: &[&str] = &["strada", "bulevardul", "soseaua", "calea", "aleea", "piata", "intrarea", "splaiul", "drumul", "pasajul"];
+const STREET_KIND_HU: &[&str] = &["utca", "ut", "ter", "korut", "rakpart", "sugarut", "setany", "koz", "sor", "fasor", "dulo"];
+const STREET_KIND_EL: &[&str] = &["οδοσ", "λεωφοροσ", "πλατεια", "παροδοσ", "παραλια", "ακτη", "leoforos", "odos"];
+const STREET_KIND_SV: &[&str] = &["gatan", "vagen", "platsen", "torget", "grand", "allen", "stigen", "esplanaden"];
+const STREET_KIND_NO: &[&str] = &["gata", "gate", "veien", "vei", "vegen", "plass", "torget", "alle"];
+const STREET_KIND_DA: &[&str] = &["gade", "vej", "alle", "boulevard", "plads", "torv", "strade", "sti"];
+const STREET_KIND_FI: &[&str] = &["katu", "tie", "polku", "kuja", "tori", "aukio", "raitti", "bulevardi", "ranta"];
+const STREET_KIND_LT: &[&str] = &["gatve", "g", "prospektas", "pr", "aleja", "al", "plentas", "aikste", "skersgatvis", "takas", "kelias"];
+const STREET_KIND_LV: &[&str] = &["iela", "bulvaris", "prospekts", "gatve", "laukums", "aleja", "dambis", "krastmala"];
+const STREET_KIND_ET: &[&str] = &["tanav", "maantee", "puiestee", "tee", "plats", "valjak"];
+const STREET_KIND_ID: &[&str] = &["jalan", "jl", "jln", "gang", "gg", "lorong", "persiaran", "lebuh", "lebuhraya", "taman"];
+const STREET_KIND_VI: &[&str] = &["duong", "pho", "ngo", "hem", "ngach"];
+const STREET_KIND_AR: &[&str] = &["شارع", "طريق", "ميدان", "جاده", "زقاق", "ساحه"];
+const STREET_KIND_HE: &[&str] = &["רחוב", "שדרות", "דרך", "סמטה", "כיכר", "כביש"];
+const STREET_KIND_UZ: &[&str] = &["kochasi", "kuchasi", "shohkochasi", "кўчаси"];
+const STREET_KIND_AZ: &[&str] = &["kucesi", "prospekti", "dongesi", "meydani", "yolu"];
+
+const STREET_KIND_TABLES: [&[&str]; 32] = [
+    STREET_KIND_DE, STREET_KIND_EN, STREET_KIND_FR, STREET_KIND_NL, STREET_KIND_ES, STREET_KIND_PT, STREET_KIND_IT, STREET_KIND_PL,
+    STREET_KIND_CS, STREET_KIND_SK, STREET_KIND_RU, STREET_KIND_UK, STREET_KIND_KK, STREET_KIND_TR, STREET_KIND_BG, STREET_KIND_YU,
+    STREET_KIND_RO, STREET_KIND_HU, STREET_KIND_EL, STREET_KIND_SV, STREET_KIND_NO, STREET_KIND_DA, STREET_KIND_FI, STREET_KIND_LT,
+    STREET_KIND_LV, STREET_KIND_ET, STREET_KIND_ID, STREET_KIND_VI, STREET_KIND_AR, STREET_KIND_HE, STREET_KIND_UZ, STREET_KIND_AZ,
+];
 
 /// Whether `w` (in canonical index form) is a generic thoroughfare kind word for `langs` (e.g. `strasse`,
-/// `gasse`, `weg`, `allee`, `platz`, `promenade` in German).
-pub fn is_street_kind(w: &str, langs: u32) -> bool {
-    if langs == 0 || w.len() > 12 {
+/// `gasse`, `weg`, `allee`, `platz`, `promenade` in German, `ulica` in Polish, `улица`/`переулок` in Russian,
+/// `көшесі` in Kazakh, `jalan` in Indonesian/Malay, `شارع` in Arabic, `רחוב` in Hebrew).
+pub fn is_street_kind(w: &str, mut langs: u32) -> bool {
+    if langs == 0 || w.len() > 24 {
         return false;
     }
-    for (l, list) in [
-        (DE, STREET_KIND_DE),
-        (NL, STREET_KIND_NL),
-        (EN, STREET_KIND_EN),
-        (FR, STREET_KIND_FR),
-        (ES, STREET_KIND_ES),
-        (IT, STREET_KIND_IT),
-        (PT, STREET_KIND_PT),
-    ] {
-        if langs & l != 0 && list.contains(&w) {
+    while langs != 0 {
+        let idx = langs.trailing_zeros() as usize;
+        langs &= langs - 1;
+        if STREET_KIND_TABLES[idx].contains(&w) {
             return true;
         }
     }
     false
+}
+
+/// Maximum custom street-type synonym pairs stored in one shard's metadata.
+pub const MAX_SYNONYMS: usize = 4096;
+
+/// Looks up `w` in sorted custom `(abbr, canonical)` synonyms and returns either the canonical target or `w`.
+/// Zero heap allocations and zero cost when `synonyms` is empty.
+#[inline]
+pub fn synonym_of<'a>(w: &'a str, synonyms: &'a [(String, String)]) -> &'a str {
+    if synonyms.is_empty() {
+        return w;
+    }
+    match synonyms.binary_search_by(|(from, _)| from.as_str().cmp(w)) {
+        Ok(i) => synonyms[i].1.as_str(),
+        Err(_) => w,
+    }
+}
+
+/// Applies sorted custom `(abbr, canonical)` synonyms in place. Zero cost when `synonyms` is empty.
+#[inline]
+pub fn apply_synonyms(words: &mut [String], synonyms: &[(String, String)]) {
+    if synonyms.is_empty() {
+        return;
+    }
+    for w in words.iter_mut() {
+        if let Ok(i) = synonyms.binary_search_by(|(from, _)| from.as_str().cmp(w.as_str())) {
+            w.clone_from(&synonyms[i].1);
+        }
+    }
+}
+
+/// Loads custom street-type synonyms from a TSV file for `tachyon build --street-synonyms <file.tsv>`.
+/// Each non-empty, non-`#` line has either:
+/// - `abbr<TAB>canonical` (applies to every shard via key `"*"`)
+/// - `cc<TAB>abbr<TAB>canonical` (applies only to country `cc`, or `"*"` for all shards)
+pub fn load_synonyms(path: &std::path::Path) -> Result<std::collections::BTreeMap<String, Vec<(String, String)>>, String> {
+    const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{}: file exceeds 4 MB limit", path.display()));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut by_cc: std::collections::BTreeMap<String, Vec<(String, String)>> = std::collections::BTreeMap::new();
+    for (lineno, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let (cc, raw_from, raw_to) = match cols.as_slice() {
+            [a, b] => ("*".to_string(), *a, *b),
+            [c, a, b] => (c.to_ascii_lowercase(), *a, *b),
+            _ => return Err(format!("{}:{}: expected 2 or 3 tab-separated columns", path.display(), lineno + 1)),
+        };
+        let from = fold(raw_from);
+        let to = fold(raw_to);
+        if from.is_empty() || to.is_empty() || from.contains(' ') || to.contains(' ') {
+            return Err(format!("{}:{}: synonym keys and targets must be single words", path.display(), lineno + 1));
+        }
+        if from == to {
+            continue;
+        }
+        let entry = by_cc.entry(cc).or_default();
+        if entry.len() >= MAX_SYNONYMS {
+            return Err(format!("{}: exceeds {MAX_SYNONYMS} synonyms for one country", path.display()));
+        }
+        entry.push((from, to));
+    }
+    for list in by_cc.values_mut() {
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list.dedup_by(|a, b| a.0 == b.0);
+    }
+    Ok(by_cc)
+}
+
+/// Merges wildcard `"*"` and country-specific synonyms into one sorted, deduplicated list for `cc`.
+pub fn synonyms_for_cc(map: &std::collections::BTreeMap<String, Vec<(String, String)>>, cc: &str) -> Vec<(String, String)> {
+    let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    if let Some(global) = map.get("*") {
+        for (k, v) in global {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(local) = map.get(cc) {
+        for (k, v) in local {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged.into_iter().take(MAX_SYNONYMS).collect()
 }
 
 /// The last part of a compound street or place name: "mariahilferstrasse" is ("mariahilfer", "strasse").

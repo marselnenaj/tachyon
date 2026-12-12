@@ -86,6 +86,9 @@ pub struct Meta {
     pub origin: [i32; 2],
     /// country code -> its name, and its names by language
     pub countries: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// optional custom `(abbr, canonical)` street-type synonyms loaded via `--street-synonyms` at build time
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synonyms: Vec<(String, String)>,
 }
 
 /* ------------------------------------------------------------------------------------------------ varints */
@@ -880,7 +883,14 @@ impl Shard {
             return Err(format!("{}: coverage section truncated ({cov_len} bytes)", path.display()));
         }
         let (o, l) = sec[Sec::Meta as usize];
-        let meta: Meta = serde_json::from_slice(&map[o..o + l]).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut meta: Meta = serde_json::from_slice(&map[o..o + l]).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.synonyms.len() > crate::text::MAX_SYNONYMS {
+            return Err(format!("{}: too many custom synonyms ({})", path.display(), meta.synonyms.len()));
+        }
+        if !meta.synonyms.is_empty() {
+            meta.synonyms.sort_by(|a, b| a.0.cmp(&b.0));
+            meta.synonyms.dedup_by(|a, b| a.0 == b.0);
+        }
         let (n_ents, n_words) = (meta.entries as u32, meta.words as u32);
         let shard = Shard { map, sec, meta, n_ents, n_words, ident };
         shard.validate_tables(path)?;
@@ -997,6 +1007,18 @@ impl Shard {
     }
     pub fn section_sizes(&self) -> Vec<(u32, usize)> {
         (1..N_SEC).map(|i| (i as u32, self.sec[i].1)).collect()
+    }
+    /// Effective language bitmask for query normalization: includes the shard's built-in `meta.langs` plus
+    /// expand-only street abbreviation rules for `meta.cc` so existing shards built with `langs = 0` work
+    /// without rebuilding (#45).
+    #[inline]
+    pub fn effective_langs(&self) -> u32 {
+        self.meta.langs | (crate::text::country_langs(&self.meta.cc) & crate::text::EXPAND_ONLY_LANGS)
+    }
+    /// Whether `w` is a canonical target of a custom `--street-synonyms` entry in this shard.
+    #[inline]
+    pub fn is_custom_synonym_target(&self, w: &str) -> bool {
+        !self.meta.synonyms.is_empty() && self.meta.synonyms.iter().any(|(_, to)| to == w)
     }
     pub fn strs(&self) -> Fc<'_> {
         Fc { blocks: cast(self.s(Sec::StrBlocks)), data: self.s(Sec::StrData), len: self.meta.strings as u32 }

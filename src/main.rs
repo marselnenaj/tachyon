@@ -2,7 +2,7 @@
 //!
 //!   tachyon build --dump <photon dump .jsonl or .jsonl.zst, or - for stdin> --out <dir> [--only at,de] [--world]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
-//!                 [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--threads 4] [--stamp <text>]
+//!                 [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads 4] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
 //!                 [--txt-separator tab] [--txt-mapping map.json] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
@@ -313,11 +313,28 @@ fn build(args: &[String]) {
         eprintln!("--extra-names needs a file path");
         std::process::exit(2)
     }
+    let street_synonyms = if let Some(path) = arg(args, "--street-synonyms") {
+        match text::load_synonyms(Path::new(&path)) {
+            Ok(map) => Some(map),
+            Err(e) => {
+                eprintln!("--street-synonyms {path}: {e}");
+                std::process::exit(1)
+            }
+        }
+    } else if flag(args, "--street-synonyms") {
+        eprintln!("--street-synonyms needs a file path");
+        std::process::exit(2)
+    } else {
+        None
+    };
     let threads: usize = arg(args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
     if let Some(pbf) = arg(args, "--pbf") {
         let cc = country_arg(args, "--pbf <extract.osm.pbf>");
         let t = Instant::now();
         let mut b = Builder::new(&cc, text::country_langs(&cc));
+        if let Some(ref map) = street_synonyms {
+            b.synonyms = text::synonyms_for_cc(map, &cc);
+        }
         b.sources.push("OpenStreetMap (ODbL), read from the raw extract".into());
         b.data_date = stamp.clone();
         add_register(&mut b, register_at.as_ref());
@@ -379,6 +396,9 @@ fn build(args: &[String]) {
         let mapping = txt_mapping(args);
         let t = Instant::now();
         let mut b = Builder::new(&cc, text::country_langs(&cc));
+        if let Some(ref map) = street_synonyms {
+            b.synonyms = text::synonyms_for_cc(map, &cc);
+        }
         let label = if table == "-" { "stdin" } else { table.as_str() };
         b.sources.push(format!("delimited text table {label} (the table's own licence)"));
         b.data_date = stamp.clone();
@@ -566,6 +586,9 @@ fn build(args: &[String]) {
                     eprintln!("the dump is not sorted by country: {cc} comes again and gets another shard");
                 }
                 let mut b = Builder::new(&cc, text::country_langs(&cc));
+                if let Some(ref map) = street_synonyms {
+                    b.synonyms = text::synonyms_for_cc(map, &cc);
+                }
                 b.data_date = date.clone();
                 b.sources.push("OpenStreetMap (ODbL) via a Photon dump".into());
                 if let Some(c) = countries.get(&cc) {
