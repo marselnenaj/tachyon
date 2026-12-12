@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.29 (2026-12-12)
+
+Expanded built-in street-type abbreviation equivalence and soft street-kind matching to 32 languages across 80+ countries (Slavic, Turkic, Nordic, Baltic, Romance, Uralic, Greek, Arabic, Hebrew, and Southeast Asian), plus optional build-time custom synonyms via `--street-synonyms <file.tsv>` (`#45`). Works immediately on existing `v3` shards without rebuilding, with zero accuracy regressions and faster language-table dispatch (`O(popcount(langs))`). Thanks to @KozinV for the clear report.
+
+### Added
+- **Global street-type abbreviations and street-kind matching (`#45`, `src/text.rs`, `src/format.rs`, `src/search.rs`, `src/world.rs`):** Added built-in abbreviation expansion and soft street-kind support across 32 language flags covering Polish (`ul.`/`al.`/`pl.`/`os.`), Czech (`ul.`/`nam.`/`tr.`/`nabr.`), Slovak, Russian/Belarusian/Kyrgyz (`ул.`/`пер.`/`пр.`/`пр-т`/`наб.`/`бул.`/`б-р`/`пл.`/`ш.`/`пр-д`/`туп.`), Ukrainian (`вул.`/`пров.`/`просп.`/`наб.`), Kazakh (`көш.`/`даңғ.`/`орам`), Turkish (`cad.`/`sok.`/`blv.`/`mah.`), Bulgarian, South Slavic (`rs`/`hr`/`ba`/`me`/`si`/`mk`), Romanian (`str.`/`bd.`/`sos.`/`cal.`/`al.`), Hungarian (`u.`/`krt.`/`rkp.`/`sgt.`), Greek (`λεωφ.`/`πλ.`/`οδ.`/`παρ.`), Nordic (`se`/`no`/`dk`/`fi`), Baltic (`lt`/`lv`/`ee`), Indonesian/Malay (`jl.`/`gg.`/`lrg.`, bidirectional so abbreviated OSM names keep matching), Vietnamese, Arabic (`ش.`/`ط.`), Hebrew (`רח'`/`שד'`), Uzbek, Azerbaijani, plus gaps in French, Dutch, Spanish, Italian, and Portuguese.
+- **Zero-rebuild compatibility on existing `v3` shards (`Shard::effective_langs`):** All newly added expand-only language tables activate automatically at query time on existing shards built with `langs = 0`.
+- **Custom build-time street synonyms (`--street-synonyms <file.tsv>`, `src/main.rs`, `src/build.rs`, `src/format.rs`):** Optional TSV file (`abbr<TAB>canonical` or `cc<TAB>abbr<TAB>canonical`, capped at 4,096 pairs/shard) persisted in `Meta.synonyms` (`skip_serializing_if = "Vec::is_empty"`), applied symmetrically at build and query time with zero extra `tachyon serve` flags and zero overhead when unused.
+
+### Fixed
+- **Cyrillic UTF-8 byte-length guard in `is_street_kind` (`src/text.rs`):** Raised the length guard from 12 to 24 bytes so multi-byte Cyrillic thoroughfare kinds (`переулок`, `проспект`, `набережная`, `даңғылы`) participate in soft street-kind matching.
+- **Prefix-less OSM street matching (`src/search.rs`, `src/world.rs`):** Prevented an unmatched generic street-kind token (`ulice` in Czech, `ulica` in Polish) from starving distinctive street tokens in `gather` or rejecting the country shard in `World::guess`.
+- **Fast bit-dispatch for language tables (`src/text.rs`):** Replaced linear table scanning with `trailing_zeros()` bit-iteration (`O(popcount(langs))`), cutting single-language table checks to 1 iteration.
+
+### Verification (`v0.1.28` vs `v0.1.29`, release build)
+- **Tests:** `104/104` tests passing (including `multilingual_street_abbreviations_legacy_shards_and_custom_synonyms` across PL, CZ, RU, KZ, HU, GR, ID, EG, IL, LT, TR and custom TSV synonyms), Clippy clean (`-D warnings`).
+- **Sealed accuracy benchmarks (`idx-v3b/world`):** `AT view-8` `1,358/1,437` (`+0.000`), `DE view-8` `1,372/1,463` (`+0.000`), `GR view-8` `1,150/1,232` (`+0.000`).
+- **Interleaved A/B throughput (`DE view-8`, `de.idx`):** `1w/1c` `+2.56%` RPS (p50 `0.217 -> 0.195 ms`), `8w/16c` `+0.29%` RPS (p50 `0.795 -> 0.791 ms`).
+
 ## 0.1.28 (2026-12-12)
 
 Security and supply-chain hardening release covering the HTTP server parser, Docker Compose runtime, and CI/CD workflows. Zero hot-path performance or accuracy changes against `v0.1.27`, 100% compatible with existing `v3` shards (no shard rebuild required).

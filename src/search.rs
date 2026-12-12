@@ -352,14 +352,15 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
     if let Some(i) = exact {
         x.ids.push((i, 1.0));
     }
-    if let Some(alt) = text::directional_alt(w, s.meta.langs) {
+    let langs = s.effective_langs();
+    if let Some(alt) = text::directional_alt(w, langs) {
         if let Some(i) = dict.find(alt) {
             x.ids.push((i, 0.999));
         }
     }
     if prefix {
         x.range = dict.prefix_range(w);
-        for alt in text::prefix_alts(w, s.meta.langs) {
+        for alt in text::prefix_alts(w, langs) {
             if let Some(i) = dict.find(alt) {
                 x.ids.push((i, 0.9));
             }
@@ -902,7 +903,8 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
 }
 
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
-    let all = words_of(&p.q, s.meta.langs);
+    let langs = s.effective_langs();
+    let all = words_of(&p.q, langs);
     if all.is_empty() || s.n_ents == 0 {
         return (vec![], false, false);
     }
@@ -913,12 +915,13 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // word of the text like any other.
     let parsed = parse_of(&p.q, s.meta.cc == "nl");
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
-    let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, s.meta.langs);
-    let mut words: Vec<&str> = text.iter().take(MAX_WORDS).map(String::as_str).collect();
+    let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs);
+    let syn = &s.meta.synonyms;
+    let mut words: Vec<&str> = text.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
     let mut after_comma_mask: u32 = 0;
     if words.is_empty() {
         // only numbers: a postcode, or a name that is a number; allow prefix autocomplete on the last token
-        words = all.iter().take(MAX_WORDS).map(String::as_str).collect();
+        words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
         nums.clear();
         last_text = true;
     } else if let Some(cw) = comma_word {
@@ -926,7 +929,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
             after_comma_mask |= 1 << i;
         }
     }
-    if s.meta.langs & text::DE != 0 && words.len() >= 3 {
+    if langs & text::DE != 0 && words.len() >= 3 {
         strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
     }
     SCRATCH.with(|m| {
@@ -936,9 +939,9 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         if words.len() >= 2 && p.typos {
             let (mut hits, full, kind_full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
             if full {
-                if nums.is_empty() && should_merge_full_split(s, &words, &hits, s.meta.langs) {
+                if nums.is_empty() && should_merge_full_split(s, &words, &hits, langs) {
                     if let Some((sw, smask)) =
-                        split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, SplitMode::Exact)
+                        split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact)
                     {
                         let (shits, sfull, _) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                         if sfull && !shits.is_empty() {
@@ -953,7 +956,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
             // exists in the shard ("Franz Josefskai", "Kurt Schumacherstraße", "Sankt Veitgasse"): exact hits
             // here are both more accurate and faster than a typo scan.
             if let Some((sw, smask)) =
-                split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, SplitMode::Exact)
+                split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact)
             {
                 let (shits, sfull, skind_full) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                 if sfull {
@@ -970,9 +973,9 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         let (mut hits, mut full, mut kind_full) =
             run(s, shard, p, &words, &nums, after_comma_mask, last_text, p.typos, false, None, sc, memo);
         if words.len() >= 2 {
-            if full && !p.typos && nums.is_empty() && should_merge_full_split(s, &words, &hits, s.meta.langs) {
+            if full && !p.typos && nums.is_empty() && should_merge_full_split(s, &words, &hits, langs) {
                 if let Some((sw, smask)) =
-                    split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, SplitMode::Exact)
+                    split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact)
                 {
                     let (shits, sfull, _) = run(s, shard, p, &sw, &nums, smask, last_text, false, false, None, sc, memo);
                     if sfull && !shits.is_empty() {
@@ -981,7 +984,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
                 }
             } else if !full {
                 let mode = if !p.typos { SplitMode::Exact } else { SplitMode::UnknownOnly };
-                if let Some((sw, smask)) = split_compound_words(s, &words, s.meta.langs, after_comma_mask, last_text, mode) {
+                if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, mode) {
                     let (shits, sfull, skind_full) =
                         run(s, shard, p, &sw, &nums, smask, last_text, p.typos, false, None, sc, memo);
                     if sfull {
@@ -1204,10 +1207,11 @@ fn run(
     near.clear();
     hits.clear();
     postcodes.clear();
+    let langs = s.effective_langs();
     let nt = words.len();
     let mut kind_mask = 0u32;
     for (i, &w) in words.iter().enumerate().take(32) {
-        if text::is_street_kind(w, s.meta.langs) {
+        if text::is_street_kind(w, langs) || s.is_custom_synonym_target(w) {
             kind_mask |= 1 << i;
         }
     }
@@ -1275,7 +1279,12 @@ fn run(
     let pairs = is_pair.iter().filter(|&&p| p).count();
     let allowed = if nt >= 3 { (pairs / 3).max(1) } else { 0 };
     // (as many words to start from as may be missing, and one: an answer has at least one of them)
-    let pivots = if pairs >= 3 && typos { allowed + 1 } else if nt >= 3 && typos { 2 } else { 1 };
+    let mut pivots = if pairs >= 3 && typos { allowed + 1 } else if nt >= 3 && typos { 2 } else { 1 };
+    // Never let a generic street-kind word (e.g. "ulice" in Czech or "ulica" in Polish when OSM omits it from
+    // street names) starve the distinctive street word when it sorts first by posting cost (#45).
+    if nt >= 2 && order[0] < 32 && kind_mask & (1 << order[0]) != 0 {
+        pivots = pivots.max(2);
+    }
     if cost(order[0]) <= CAP_BYTES {
         let mut skipped_pivot = false;
         for &i in order.iter().take(pivots) {
@@ -2210,15 +2219,17 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     } else {
         p.q.as_str()
     };
-    let all = words_of(q_str, s.meta.langs);
+    let langs = s.effective_langs();
+    let all = words_of(q_str, langs);
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
     let parsed = parse_of(q_str, s.meta.cc == "nl");
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
-    let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, s.meta.langs);
-    let mut words: Vec<&str> = text_words.iter().take(MAX_WORDS).map(String::as_str).collect();
+    let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs);
+    let syn = &s.meta.synonyms;
+    let mut words: Vec<&str> = text_words.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
     let mut after_comma_mask: u32 = 0;
     if words.is_empty() {
-        words = all.iter().take(MAX_WORDS).map(String::as_str).collect();
+        words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
         nums.clear();
         last_text = true;
     } else if let Some(cw) = comma_word {
@@ -2226,7 +2237,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
             after_comma_mask |= 1 << i;
         }
     }
-    if s.meta.langs & text::DE != 0 && words.len() >= 3 {
+    if langs & text::DE != 0 && words.len() >= 3 {
         strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
     }
 
