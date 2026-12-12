@@ -1073,8 +1073,9 @@ impl Shard {
         };
         let nw = self.n_words as usize;
         let ne = self.n_ents as usize;
+        let pairs_len = cast::<u64>(self.s(Sec::DictPairs)).len();
         if cast::<u64>(self.s(Sec::DictMask)).len() < nw
-            || cast::<u64>(self.s(Sec::DictPairs)).len() < nw
+            || (pairs_len != 0 && pairs_len < nw)
             || self.s(Sec::DictLen).len() < nw
         {
             return Err(format!("{}: word metadata sections shorter than meta.words ({nw})", path.display()));

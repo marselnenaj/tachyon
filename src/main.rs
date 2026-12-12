@@ -301,6 +301,57 @@ fn build(args: &[String]) {
             std::process::exit(2)
         }
     }
+    // (--profile mobile|light|address: compact shards for offline mobile apps, Pi, or low-RAM servers)
+    let mut opts = match arg(args, "--profile").as_deref() {
+        None if flag(args, "--profile") => {
+            eprintln!("--profile needs a value (full, mobile, light, or address)");
+            std::process::exit(2)
+        }
+        None | Some("full") => tachyon::build::BuildOptions::full(),
+        Some("mobile" | "light") => tachyon::build::BuildOptions::mobile(),
+        Some("address") => tachyon::build::BuildOptions::address(),
+        Some(v) => {
+            eprintln!("--profile {v}: expected full, mobile, light, or address");
+            std::process::exit(2)
+        }
+    };
+    if flag(args, "--no-house-osm") {
+        opts.house_osm = false;
+    }
+    if flag(args, "--no-sounds") {
+        opts.sounds = false;
+    }
+    if flag(args, "--no-word-pairs") {
+        opts.word_pairs = false;
+    }
+    if flag(args, "--no-geom") {
+        opts.geom = false;
+    }
+    if flag(args, "--no-houses") {
+        opts.houses = false;
+    }
+    if flag(args, "--no-pois") {
+        opts.poi_mode = tachyon::build::PoiMode::None;
+    }
+    if flag(args, "--no-osm-ids") {
+        opts.keep_osm_id = false;
+    }
+    tachyon::build::set_default_options(opts);
+    let states: Option<Vec<String>> = arg(args, "--state").map(|s| {
+        s.split(',').map(|x| text::fold(x.trim())).filter(|x| !x.is_empty()).collect()
+    });
+    if states.is_none() && flag(args, "--state") {
+        eprintln!("--state needs a comma-separated list of state names");
+        std::process::exit(2)
+    }
+    let state_matches = |p: &Place, states: &[String]| -> bool {
+        if !p.state.is_empty() && states.iter().any(|s| text::fold(&p.state) == *s) {
+            return true;
+        }
+        p.kind == tachyon::build::Kind::Place
+            && matches!(p.atype.as_str(), "state" | "country")
+            && p.names.iter().any(|n| states.iter().any(|s| text::fold(n) == *s))
+    };
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
     let register_at = arg(args, "--register-at");
@@ -492,6 +543,7 @@ fn build(args: &[String]) {
     // On the reading threads (DuckDB's morsels): everything about a place that needs no other place, numbering
     // included. Here, in the dump's order: the batches go to their shard's builder.
     let only = &only;
+    let states = &states;
     let map = |events: Vec<dump::Event>| -> Mapped {
         let mut m = Mapped { pieces: Vec::new(), world: None, places: 0 };
         let (mut shard_cc, mut shard, mut world_places) = (String::new(), Vec::new(), Vec::new());
@@ -514,6 +566,11 @@ fn build(args: &[String]) {
             p.cc = sanitize_cc(&p.cc);
             if only.as_ref().is_some_and(|o| !o.contains(&p.cc)) {
                 continue;
+            }
+            if let Some(st) = states.as_deref() {
+                if !state_matches(&p, st) {
+                    continue;
+                }
             }
             if p.cc == "at" && p.city == "Wien" {
                 if let Some(d) = register_at::wien_district(&p.postcode) {

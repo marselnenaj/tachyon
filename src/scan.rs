@@ -36,6 +36,7 @@ fn typo_body_popcnt(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: us
     let span = b - a;
     let maxd32 = maxd as u32;
     let maxp32 = (3 * maxd) as u32;
+    let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base < hi {
         let end = (base + 32).min(hi);
@@ -44,7 +45,7 @@ fn typo_body_popcnt(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: us
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let m = masks[i];
-            if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (qp & !pairs[i]).count_ones() > maxp32 {
+            if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (has_pairs && (qp & !pairs[i]).count_ones() > maxp32) {
                 continue;
             }
             out.push(i as u32);
@@ -62,6 +63,7 @@ fn prefix_body_popcnt(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: 
     }
     let a = longer + 1;
     let span = u8::MAX - a;
+    let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base < hi {
         let end = (base + 32).min(hi);
@@ -69,7 +71,7 @@ fn prefix_body_popcnt(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: 
         while bits != 0 {
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if (qm & !masks[i]).count_ones() > 1 || (qp & !pairs[i]).count_ones() > 3 {
+            if (qm & !masks[i]).count_ones() > 1 || (has_pairs && (qp & !pairs[i]).count_ones() > 3) {
                 continue;
             }
             out.push(i as u32);
@@ -85,6 +87,7 @@ fn typo_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a:
         return;
     }
     let span = b - a;
+    let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base < hi {
         let end = (base + 32).min(hi);
@@ -93,7 +96,7 @@ fn typo_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a:
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let m = masks[i];
-            if more_than(qm & !m, maxd) || more_than(m & !qm, maxd) || more_than(qp & !pairs[i], 3 * maxd) {
+            if more_than(qm & !m, maxd) || more_than(m & !qm, maxd) || (has_pairs && more_than(qp & !pairs[i], 3 * maxd)) {
                 continue;
             }
             out.push(i as u32);
@@ -110,6 +113,7 @@ fn prefix_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, 
     }
     let a = longer + 1;
     let span = u8::MAX - a;
+    let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base < hi {
         let end = (base + 32).min(hi);
@@ -117,7 +121,7 @@ fn prefix_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, 
         while bits != 0 {
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if more_than(qm & !masks[i], 1) || more_than(qp & !pairs[i], 3) {
+            if more_than(qm & !masks[i], 1) || (has_pairs && more_than(qp & !pairs[i], 3)) {
                 continue;
             }
             out.push(i as u32);
