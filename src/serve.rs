@@ -800,7 +800,12 @@ fn connection(sh: &Shared, stream: TcpStream) {
         let header_deadline = Instant::now() + HEADER_TIMEOUT;
         let mut parts = line.split_whitespace();
         let (method, target, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+        if method.is_empty()
+            || !target.starts_with('/')
+            || target.bytes().any(|b| b < 0x21 || b == 0x7f)
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            || parts.next().is_some()
+        {
             let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
@@ -869,7 +874,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 extra: "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Max-Age: 86400\r\n".into(),
             }
         } else {
-            answer(405, "text/plain", "GET only".into())
+            let allow = if cors { "Allow: GET, HEAD, OPTIONS\r\n" } else { "Allow: GET, HEAD\r\n" };
+            Answer { status: 405, ctype: "text/plain", body: "GET only".into(), extra: allow.into() }
         };
         let t_write = Instant::now();
         let written = write_http_response(

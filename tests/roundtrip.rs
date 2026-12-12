@@ -3276,3 +3276,132 @@ fn build_name_langs_extra_names_and_debug_explain() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_server_hardening_rejects_smuggling_oversized_and_malformed_requests() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("tachyon-http-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", tachyon::text::DE);
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Place,
+        key: "place".into(),
+        value: "city".into(),
+        names: vec!["Wien".into()],
+        name_en: "Vienna".into(),
+        cc: "at".into(),
+        lon: 16.3725,
+        lat: 48.2083,
+        importance: 0.8,
+        osm_type: b'R',
+        osm_id: 109166,
+        ..Default::default()
+    });
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    // Pick a free ephemeral loopback port
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let bin = env!("CARGO_BIN_EXE_tachyon");
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--data",
+            dir.to_str().unwrap(),
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--workers",
+            "2",
+            "--no-warm",
+            "--answer-cache-mb",
+            "2",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let send_raw = |payload: &[u8]| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(payload).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    // Wait for server readiness
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+            if s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_ok() {
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                if buf.starts_with("HTTP/1.1 200") {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "tachyon serve did not become ready");
+
+    // 1. Transfer-Encoding smuggling rejected with 501 + connection closed
+    let r = send_raw(b"GET /api?q=Wien HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 501"), "expected 501, got: {r}");
+
+    // 2. Non-zero Content-Length forces Connection: close (smuggled 2nd request never served)
+    let r = send_raw(b"GET /api?q=Wien HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhelloGET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 200"), "expected 200, got: {r}");
+    assert!(r.contains("Connection: close"), "expected Connection: close, got: {r}");
+    assert_eq!(r.matches("HTTP/1.1 ").count(), 1, "smuggled second request must not be answered");
+
+    // 3. Malformed request lines rejected with 400
+    assert!(send_raw(b"GET /api?q=Wien HTTP/1.1 EXTRA\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 400"));
+    assert!(send_raw(b"GET /api?q=Wien HTTP/9.9\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 400"));
+    assert!(send_raw(b"GET http://evil.example/api?q=Wien HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 400"));
+
+    // 4. Disallowed HTTP methods return 405 with Allow header
+    let r = send_raw(b"POST /api?q=Wien HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 405"), "expected 405, got: {r}");
+    assert!(r.contains("Allow: GET, HEAD"), "expected Allow header, got: {r}");
+
+    // 5. Oversized request line -> 414; oversized header -> 431
+    let big_uri = format!("GET /api?q={} HTTP/1.1\r\nHost: localhost\r\n\r\n", "a".repeat(17_000));
+    assert!(send_raw(big_uri.as_bytes()).starts_with("HTTP/1.1 414"));
+    let big_hdr = format!("GET /api?q=Wien HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n", "b".repeat(17_000));
+    assert!(send_raw(big_hdr.as_bytes()).starts_with("HTTP/1.1 431"));
+
+    // 6. Malformed percent-encoding and NUL bytes never panic
+    let r = send_raw(b"GET /api?q=Wien%ZZ%E0%A4%A%00 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 200") || r.starts_with("HTTP/1.1 400"), "unexpected response: {r}");
+
+    // 7. Answer cache isolation for &debug=1
+    fn body_of(raw: &str) -> &str {
+        raw.split_once("\r\n\r\n").unwrap().1
+    }
+    let r_norm1 = send_raw(b"GET /api?q=Wien&limit=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let v_norm1: serde_json::Value = serde_json::from_str(body_of(&r_norm1)).unwrap();
+    assert!(v_norm1["features"][0]["properties"].get("debug").is_none());
+
+    let r_dbg = send_raw(b"GET /api?q=Wien&limit=1&debug=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let v_dbg: serde_json::Value = serde_json::from_str(body_of(&r_dbg)).unwrap();
+    assert_eq!(v_dbg["features"][0]["properties"]["debug"]["match"], "exact");
+
+    let r_norm2 = send_raw(b"GET /api?q=Wien&limit=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let v_norm2: serde_json::Value = serde_json::from_str(body_of(&r_norm2)).unwrap();
+    assert!(v_norm2["features"][0]["properties"].get("debug").is_none());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
