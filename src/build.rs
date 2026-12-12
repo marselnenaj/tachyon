@@ -1334,6 +1334,7 @@ impl Builder {
             origin: [x0, y0],
             countries: self.countries.clone(),
             hot,
+            rev: if v4 { format::V4_REV } else { 0 },
         };
         let tmp = out.with_extension("part");
         let mut w = Writer::create(&tmp)?;
@@ -1341,6 +1342,45 @@ impl Builder {
             w = w.v3();
         }
         w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
+
+        // per-house-number OpenStreetMap (osm_type, osm_id), per-type zigzag delta-coded, only for streets that
+        // have at least one house number with an OSM identity. Encoded before the sections: a v4 cold record
+        // says where its street's ids begin, a v3 shard has a table of them (`NumOsmOff`).
+        let mut num_osm: Vec<u8> = Vec::new();
+        let mut num_osm_off: Vec<u64> = Vec::new();
+        let mut num_osm_at = vec![format::NONE_OFF; n];
+        for (i, d) in drafts.iter().enumerate() {
+            if d.nums.is_empty() || !d.nums.iter().any(|n| format::unpack_osm(n.3).is_some()) {
+                continue;
+            }
+            let at = num_osm.len() as u64;
+            if at > u32::MAX as u64 {
+                break;
+            }
+            num_osm_off.push((i as u64) << 32 | at);
+            num_osm_at[i] = at;
+            let mut prev = [0i64; 4];
+            for &(_, _, _, osm) in &d.nums {
+                if let Some((ch, oid)) = format::unpack_osm(osm) {
+                    let t: usize = match ch {
+                        b'N' => 1,
+                        b'W' => 2,
+                        b'R' => 3,
+                        _ => {
+                            num_osm.push(0);
+                            continue;
+                        }
+                    };
+                    let delta = oid as i64 - prev[t];
+                    prev[t] = oid as i64;
+                    let zz = ((delta << 1) ^ (delta >> 63)) as u64;
+                    put((zz << 2) | (t as u64), &mut num_osm);
+                } else {
+                    num_osm.push(0);
+                }
+            }
+        }
+        let (num_osm, num_osm_off, num_osm_at) = (&num_osm, &num_osm_off, &num_osm_at);
 
         // section groups are built in memory in parallel, then written in their usual order
         let adms = &self.n.adms;
@@ -1463,7 +1503,17 @@ impl Builder {
                         let cold_base = cold.len();
                         rows.clear();
                         area.clear();
-                        for i in first..(first + HOT_BLOCK).min(n) {
+                        let last = (first + HOT_BLOCK).min(n);
+                        // (a block with house numbers begins with where its first street's numbers and its first
+                        // OSM ids are: its streets count from there, in one or two bytes instead of four)
+                        let (mut num_base, mut osm_base) = (0, 0);
+                        if let Some(i) = (first..last).find(|&i| !drafts[i].nums.is_empty()) {
+                            num_base = num_at[i];
+                            osm_base = num_osm_at[first..last].iter().copied().find(|&at| at != format::NONE_OFF).unwrap_or(0);
+                            put(num_base, &mut cold);
+                            put(osm_base, &mut cold);
+                        }
+                        for i in first..last {
                             let d = &drafts[i];
                             let has_addr = d.street != 0 || d.hnr != 0;
                             let mut flags = d.kind;
@@ -1534,8 +1584,10 @@ impl Builder {
                                 put(opt(d.hnr), &mut cold);
                             }
                             if flags & format::F_NUM != 0 {
-                                put(num_at[i], &mut cold);
+                                put(num_at[i] - num_base, &mut cold);
                                 put(d.nums.len() as u64, &mut cold);
+                                // (0: no OSM ids, else where they begin, plus one)
+                                put(if num_osm_at[i] == format::NONE_OFF { 0 } else { num_osm_at[i] - osm_base + 1 }, &mut cold);
                             }
                         }
                         w.write(&rows)?;
@@ -1902,16 +1954,54 @@ impl Builder {
                 let mut buf: Vec<u8> = Vec::new();
                 // simplified street polylines for reverse geocoding
                 let mut geom_off: Vec<u64> = Vec::new();
+                // (v4: the streets of a block, their lines so far and where each street's begin in them)
+                let mut blk: Vec<(usize, usize)> = Vec::new();
+                let mut body: Vec<u8> = Vec::new();
+                let mut head: Vec<u8> = Vec::new();
+                // a v4 block: the length of its head, then for every street after the first how far its number is
+                // from the street before and how long that street's lines are, then the lines. `GeomOff` has the
+                // first street of every block and where the block begins.
+                type Blk = Vec<(usize, usize)>;
+                let mut flush = |w: &mut Sections, geom_off: &mut Vec<u64>, blk: &mut Blk, body: &mut Vec<u8>| -> io::Result<bool> {
+                    if blk.is_empty() {
+                        return Ok(true);
+                    }
+                    let at = w.len();
+                    if at > u32::MAX as u64 {
+                        return Ok(false);
+                    }
+                    geom_off.push((blk[0].0 as u64) << 32 | at);
+                    head.clear();
+                    for k in 1..blk.len() {
+                        put((blk[k].0 - blk[k - 1].0) as u64, &mut head);
+                        put((blk[k].1 - blk[k - 1].1) as u64, &mut head);
+                    }
+                    let mut len = Vec::new();
+                    put(head.len() as u64, &mut len);
+                    w.write(&len)?;
+                    w.write(&head)?;
+                    w.write(body)?;
+                    blk.clear();
+                    body.clear();
+                    Ok(true)
+                };
                 w.begin(Sec::GeomData)?;
                 for (i, d) in drafts.iter().enumerate() {
                     if d.lines.is_empty() {
                         continue;
                     }
-                    let at = w.len();
-                    if at > u32::MAX as u64 {
-                        break;
+                    if v4 {
+                        if blk.len() == format::GEOM_BLOCK && !flush(&mut w, &mut geom_off, &mut blk, &mut body)? {
+                            break;
+                        }
+                        blk.push((i, body.len()));
+                    } else {
+                        let at = w.len();
+                        if at > u32::MAX as u64 {
+                            break;
+                        }
+                        geom_off.push((i as u64) << 32 | at);
                     }
-                    geom_off.push((i as u64) << 32 | at);
                     buf.clear();
                     put(d.lines.len() as u64, &mut buf);
                     let (ex, ey) = (unit(d.x), unit(d.y));
@@ -1924,8 +2014,13 @@ impl Builder {
                             (px, py) = (ux, uy);
                         }
                     }
-                    w.write(&buf)?;
+                    if v4 {
+                        body.extend_from_slice(&buf);
+                    } else {
+                        w.write(&buf)?;
+                    }
                 }
+                flush(&mut w, &mut geom_off, &mut blk, &mut body)?;
                 w.end();
                 w.section_u64(Sec::GeomOff, &geom_off)?;
                 Ok(w)
@@ -1988,45 +2083,11 @@ impl Builder {
             }),
             Box::new(|| {
                 let mut w = Sections::default();
-                let mut buf: Vec<u8> = Vec::new();
-                // per-house-number OpenStreetMap (osm_type, osm_id), per-type zigzag delta-coded, only for streets
-                // that have at least one house number with an OSM identity (optional backwards-compatible section)
-                let mut num_osm_off: Vec<u64> = Vec::new();
-                w.begin(Sec::NumOsmData)?;
-                for (i, d) in drafts.iter().enumerate() {
-                    if d.nums.is_empty() || !d.nums.iter().any(|n| format::unpack_osm(n.3).is_some()) {
-                        continue;
-                    }
-                    let at = w.len();
-                    if at > u32::MAX as u64 {
-                        break;
-                    }
-                    num_osm_off.push((i as u64) << 32 | at);
-                    buf.clear();
-                    let mut prev = [0i64; 4];
-                    for &(_, _, _, osm) in &d.nums {
-                        if let Some((ch, oid)) = format::unpack_osm(osm) {
-                            let t: usize = match ch {
-                                b'N' => 1,
-                                b'W' => 2,
-                                b'R' => 3,
-                                _ => {
-                                    buf.push(0);
-                                    continue;
-                                }
-                            };
-                            let delta = oid as i64 - prev[t];
-                            prev[t] = oid as i64;
-                            let zz = ((delta << 1) ^ (delta >> 63)) as u64;
-                            put((zz << 2) | (t as u64), &mut buf);
-                        } else {
-                            buf.push(0);
-                        }
-                    }
-                    w.write(&buf)?;
+                // the house OSM ids (an optional section), and in a v3 shard where each street's begin
+                w.section(Sec::NumOsmData, num_osm)?;
+                if !v4 {
+                    w.section_u64(Sec::NumOsmOff, num_osm_off)?;
                 }
-                w.end();
-                w.section_u64(Sec::NumOsmOff, &num_osm_off)?;
                 Ok(w)
             }),
         ];

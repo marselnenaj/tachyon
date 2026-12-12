@@ -33,6 +33,12 @@ All numbers are little-endian. Every section starts on an 8-byte boundary. `Shar
 Shards of the format before (`TACHYON\x03`, entries as one varint record each) are still read, and
 `tachyon build --format 3` still writes them for servers older than format 4.
 
+A format 4 shard says in `Meta` under `rev` which revision of the layout it has. This document describes
+revision 1, the only one that is read: a format 4 shard without `rev` (the first format 4 builds, which had a
+table of house OSM offsets, absolute house number offsets in the cold records and one street line offset a
+street) is refused when it is opened and has to be built again. Format 3 shards have no revision and are not
+affected.
+
 ## How one query walks a shard
 
 1. **Shard routing (`World::guess`):** Each country shard checks its compact `WordBloom` (and `Coverage` bitmap when a map view is given) in RAM so irrelevant countries never page their dictionaries from disk.
@@ -75,11 +81,13 @@ Shards of the format before (`TACHYON\x03`, entries as one varint record each) a
 | Sounds | German shards: words by the hash of their phonetic code | sorted pairs of 4 + 4 bytes |
 | Prefix entries | for beginnings shared by more than 1,500 words, their 64 most important entries | 16-byte keys, 64 entry numbers each |
 | Coverage | which one-degree cells of the world the shard has anything in | a bitmap of 8,100 bytes |
-| Street lines | simplified polylines of streets for reverse geocoding, indexed by `(ent_id << 32 | off)` | sorted 8-byte offsets + delta varints |
+| Street lines | simplified polylines of streets for reverse geocoding, in blocks of 16 streets | delta varints, see below |
+| Street line offsets | per block of 16 streets, its first street and where the block begins: `(ent_id << 32 \| off)` (format 3: one for every street) | sorted, 8 bytes a block |
 | Translated names | `name:de`, `name:fr`, `name:it` when different from `name` | sorted 8-byte `(ent_id, lang, str_id)` |
 | Adm lang names | translated `city`/`district`/`county`/`state`/`locality` (`en`, `de`, `fr`, `it`) | sorted 8-byte `(adm_id, field, lang, str_id)` |
 | Word bloom | compact 2-hash Bloom filter of dictionary words and 3-char prefixes (~1.25 bytes/word) for positionless routing | bit array |
-| House OSM ids | optional per-house `(osm_type, osm_id)` for streets with OSM house numbers, read only during JSON formatting | sorted 8-byte `(ent_id << 32 \| off)` + per-type zigzag delta varints |
+| House OSM ids | optional per-house `(osm_type, osm_id)` for streets with OSM house numbers, read only during JSON formatting | per-type zigzag delta varints, found through the street's cold record, see below |
+| House OSM offsets | format 3 only: where each street's house OSM ids begin | sorted 8-byte `(ent_id << 32 \| off)` |
 
 ### An entry
 
@@ -111,7 +119,7 @@ four bytes.
 
 The block tables are checked when a shard is opened; a row's two offsets are checked when it is read. A row
 of a damaged file that points outside its section reads as an entry without words, and its cold record as
-zeros.
+zeros. A cold record whose house numbers lie outside `House numbers` reads as a street without numbers.
 
 Its **cold record** is read only for the hits of an answer, and for candidates of a query with a house number
 or postcode:
@@ -124,7 +132,14 @@ or postcode:
 | extent of what is not a street | as below, optional |
 | English name | varint, optional |
 | street and house number of a named object | 2 varints, optional |
-| house numbers: offset and count | 2 varints, optional |
+| house numbers: where they begin (counted from the block's base), how many, and where their OSM ids begin (counted from the block's base, plus one; 0 for none) | 3 varints, optional |
+
+A block of 16 cold records in which any entry has house numbers begins with two varints, before the record
+of its first entry: where the house numbers of the block's first such street begin in `House numbers`, and
+where the first house OSM ids of the block begin in `House OSM ids` (0 when no street of the block has any).
+The streets of the block count from these two bases, so an offset takes one or two bytes instead of four. A
+block without house numbers has no such head, and nothing reads one. A record is still found directly: the
+offset in the hot row counts from the block's beginning, the head included.
 
 An extent is the distance from the point to the west edge, doubled, with the low bit saying whether the
 distances to the north, east and south edge follow as three more varints. The extent of a point is one byte.
@@ -137,6 +152,37 @@ the few thousand entries of Hanau and never looks at the other Hauptstraßen of 
 
 A street's numbers are sorted by their leading number. Each is written as the gap to the number before it, an
 optional rest (`a`, `-16`, `/3`), and the distance of its point to the point before it. Most take 3 to 4 bytes.
+
+### House OSM ids
+
+For a street with at least one house that has an OpenStreetMap id: one varint a house, in the order of the
+street's house numbers. 0 is a house without an id. Any other value is `zigzag(delta) << 2 | type` (1 node,
+2 way, 3 relation), where the delta is taken from the last id of the same type in this street.
+
+The street's cold record says where its ids begin, so an answer with a house number reads them without a
+search (format 3 has a sorted table of `(ent_id << 32 | off)` instead, `House OSM offsets`, which format 4
+does not write). An offset is not checked when a shard is opened. One that points outside the section in a
+damaged file reads as a house without an id, as does a house past the street's count.
+
+### Street lines
+
+The streets that have lines are grouped in blocks of 16, in entry order. `Street line offsets` has one
+8-byte entry a block: the number of its first street in the high half, where the block begins in the low
+half. A block is
+
+- the length of its head in bytes (varint),
+- the head: for every street of the block after the first, how far its entry number is from the street
+  before it and how many bytes the lines of that street before it take (2 varints),
+- the lines of its streets, one street after the other.
+
+A street's lines are the number of its polylines, then for each the number of its points and the points as
+zigzag deltas, the first from the street's own point. A street is found by a binary search for the last
+block that begins at or before it and a walk through at most 15 pairs of the head. Index and heads together
+take under a third of the bytes that one 8-byte offset a street did (format 3 still has those, and no heads).
+
+The block entries are checked when a shard is opened: every offset lies in the section, and entry numbers
+and offsets ascend. A head is checked when it is read: one that reaches past the section, or names no such
+street, reads as a street without lines.
 
 ## Why not a search engine library
 

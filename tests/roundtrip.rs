@@ -3641,3 +3641,310 @@ fn v4_multi_block_roundtrip_matches_v3_across_hot_block_boundaries() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A town of 70 streets for the tests of the v4 layout: most with lines (several blocks of `GEOM_BLOCK`, with
+/// gaps), a quarter each without houses, with houses that all have OSM ids, with houses that have none, and
+/// with both; places and objects in between so the streets do not have consecutive numbers.
+fn compact_shard(dir: &std::path::Path, fmt: u8) -> std::path::PathBuf {
+    use tachyon::build::{Kind, Place};
+    let mut b = Builder::new("at", text::DE);
+    b.format = fmt;
+    let pt = |x: f64, y: f64| ((x * 1e5).round() as i32, (y * 1e5).round() as i32);
+    for i in 0..70u32 {
+        let (lon, lat) = (16.30 + (i % 10) as f64 * 0.004, 48.18 + (i / 10) as f64 * 0.003);
+        let sname = format!("Kompaktgasse{i}");
+        let mut lines = Vec::new();
+        if i % 5 != 4 {
+            lines.push(vec![pt(lon - 0.001, lat), pt(lon, lat + 0.0001), pt(lon + 0.001, lat)]);
+            if i % 3 == 0 {
+                lines.push(vec![pt(lon, lat), pt(lon, lat + 0.0008)]);
+            }
+        }
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec![sname.clone()],
+            postcode: "1100".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon,
+            lat,
+            importance: 0.3 - i as f32 * 0.001,
+            osm_type: b'W',
+            osm_id: 20_000 + i as u64,
+            lines,
+            ..Default::default()
+        });
+        // (house, OSM type or 0 for a house without an OSM id)
+        let houses: &[(u32, u8)] = match i % 4 {
+            0 => &[],
+            1 => &[(1, b'N'), (2, b'W'), (3, b'N'), (5, b'R')],
+            2 => &[(4, 0), (6, 0)],
+            _ => &[(7, b'W'), (8, 0), (9, b'N')],
+        };
+        for &(h, t) in houses {
+            b.add(&Place {
+                kind: Kind::House,
+                key: "place".into(),
+                value: "house".into(),
+                street: sname.clone(),
+                housenumber: format!("{h}"),
+                postcode: "1100".into(),
+                city: "Wien".into(),
+                cc: "at".into(),
+                lon: lon + h as f64 * 0.0001,
+                lat: lat + 0.0002,
+                osm_type: t,
+                // (ids that rise and fall along a street: the deltas have both signs)
+                osm_id: if t == 0 { 0 } else { 5_000_000 + ((i * 37 + h * 1013) % 900) as u64 * 1000 },
+                ..Default::default()
+            });
+        }
+        if i % 3 == 0 {
+            b.add(&Place {
+                kind: if i % 2 == 0 { Kind::Place } else { Kind::Poi },
+                key: if i % 2 == 0 { "place" } else { "amenity" }.into(),
+                value: if i % 2 == 0 { "suburb" } else { "cafe" }.into(),
+                names: vec![format!("Kompaktort{i}")],
+                city: "Wien".into(),
+                cc: "at".into(),
+                lon: lon + 0.0005,
+                lat: lat - 0.0005,
+                importance: 0.5 - i as f32 * 0.002,
+                osm_type: b'N',
+                osm_id: 40_000 + i as u64,
+                ..Default::default()
+            });
+        }
+    }
+    let p = dir.join(format!("v{fmt}.idx"));
+    b.finish(&p, "test").unwrap();
+    p
+}
+
+/// Where a section is in a shard file: its entry in the directory, its offset and its length.
+fn section_of(f: &[u8], sec: tachyon::format::Sec) -> (usize, usize, usize) {
+    let word = |at: usize| u64::from_le_bytes(f[at..at + 8].try_into().unwrap()) as usize;
+    let at = (0..word(8)).map(|k| 16 + 24 * k).find(|&at| word(at) == sec as usize).unwrap();
+    (at, word(at + 8), word(at + 16))
+}
+
+#[test]
+fn v4_house_osm_ids_and_street_lines_match_v3() {
+    use tachyon::format::{Sec, Shard, GEOM_BLOCK, HOT_BLOCK, NONE_OFF};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-v4-compact", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (p3, p4) = (compact_shard(&dir, 3), compact_shard(&dir, 4));
+    let (s3, s4) = (Shard::open(&p3).unwrap(), Shard::open(&p4).unwrap());
+    assert!(!s3.v4 && s4.v4);
+    assert_eq!((s3.meta.rev, s4.meta.rev), (0, tachyon::format::V4_REV));
+    assert_eq!(s3.n_ents, s4.n_ents);
+    assert!(s4.n_ents as usize > 4 * HOT_BLOCK);
+
+    let lines_of = |s: &Shard, id: u32| {
+        let (e, mut pts, mut lines) = (s.ent(id), Vec::new(), Vec::new());
+        let has = s.geom(id, e.x, e.y, &mut pts, |l| lines.push(l.to_vec()));
+        (has, lines)
+    };
+    let (mut with_lines, mut with_osm, mut without_osm, mut ids, mut no_ids) = (0, 0, 0, 0, 0);
+    let mut cur = (usize::MAX, 0, 0);
+    for id in 0..s4.n_ents {
+        let (e3, e4) = (s3.ent(id), s4.ent(id));
+        assert_eq!((e3.kind, e3.name, e3.num_off, e3.nnum), (e4.kind, e4.name, e4.num_off, e4.nnum), "entry {id}");
+        // street lines
+        let (l3, l4) = (lines_of(&s3, id), lines_of(&s4, id));
+        assert_eq!(l3, l4, "lines of entry {id}");
+        with_lines += usize::from(l4.0);
+        assert!(l4.0 || l4.1.is_empty());
+        // house OSM ids: by the entry's number, by the entry, and by an entry with only its hot row
+        let hot = s4.ent_cursor(id, &mut cur);
+        let mut any = false;
+        for k in 0..e4.nnum {
+            let want = s3.num_osm(id, k);
+            assert_eq!(want, s4.num_osm(id, k), "house {k} of entry {id}");
+            assert_eq!(want, s4.num_osm_ent(&e4, k), "house {k} of entry {id}");
+            assert_eq!(want, s4.num_osm_ent(&hot, k), "house {k} of entry {id} (hot row)");
+            assert_eq!(want, s3.num_osm_ent(&e3, k), "house {k} of entry {id} (v3)");
+            any |= want.is_some();
+            ids += usize::from(want.is_some());
+            no_ids += usize::from(want.is_none());
+        }
+        // (past a street's last house, and of what has no houses: nothing)
+        for k in [e4.nnum, e4.nnum + 1, u32::MAX] {
+            assert_eq!(s4.num_osm(id, k), None);
+            assert_eq!(s4.num_osm_ent(&e4, k), None);
+        }
+        assert_eq!(e4.num_osm_off != NONE_OFF, any, "entry {id}");
+        assert_eq!(e3.num_osm_off, NONE_OFF);
+        if e4.nnum > 0 {
+            with_osm += usize::from(any);
+            without_osm += usize::from(!any);
+        }
+    }
+    assert_eq!(s4.num_osm(s4.n_ents, 0), None);
+    assert_eq!(s4.num_osm(u32::MAX, 0), None);
+    assert!(with_lines > 3 * GEOM_BLOCK, "{with_lines} streets with lines");
+    assert!(with_osm >= 30 && without_osm >= 15 && ids >= 90 && no_ids >= 45, "{with_osm} {without_osm} {ids} {no_ids}");
+
+    // what v4 leaves out: the table of house OSM ids, and all but one geom offset a block
+    let size = |s: &Shard, sec: Sec| s.section_sizes().iter().find(|&&(id, _)| id == sec as u32).unwrap().1;
+    assert_eq!(size(&s3, Sec::NumOsmOff), 8 * with_osm);
+    assert_eq!(size(&s4, Sec::NumOsmOff), 0);
+    assert_eq!(size(&s3, Sec::NumOsmData), size(&s4, Sec::NumOsmData));
+    assert_eq!(size(&s3, Sec::GeomOff), 8 * with_lines);
+    assert_eq!(size(&s4, Sec::GeomOff), 8 * with_lines.div_ceil(GEOM_BLOCK));
+    assert_eq!(size(&s3, Sec::NumData), size(&s4, Sec::NumData));
+
+    // the same answers, byte for byte: forward with house numbers, reverse on streets and houses
+    let (d3, d4) = (dir.join("w3"), dir.join("w4"));
+    for (d, p) in [(&d3, &p3), (&d4, &p4)] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::copy(p, d.join("at.idx")).unwrap();
+    }
+    let (w3, w4) = (World::open(&d3).unwrap(), World::open(&d4).unwrap());
+    let mut house_ids = 0;
+    for i in 0..70u32 {
+        for h in [1, 4, 7, 8, 9] {
+            let q = format!("Kompaktgasse{i} {h} Wien");
+            let p = Query { q: q.clone(), lon: Some(16.32), lat: Some(48.19), limit: 5, typos: true, ..Default::default() };
+            let (j3, j4) = (w3.photon_json(&w3.search(&p), "en"), w4.photon_json(&w4.search(&p), "en"));
+            assert_eq!(j3, j4, "query {q}");
+            assert_eq!(w3.photon_json_tree(&w3.search(&p), "en"), w4.photon_json_tree(&w4.search(&p), "en"), "query {q}");
+            house_ids += usize::from(j4.contains("\"housenumber\"") && j4.contains("\"osm_id\":5"));
+        }
+        let (lon, lat) = (16.30 + (i % 10) as f64 * 0.004, 48.18 + (i / 10) as f64 * 0.003);
+        for (dx, dy) in [(0.0, 0.0), (0.0007, 0.00005), (0.0003, 0.0002), (-0.0009, 0.0004)] {
+            let (h3, h4) = (w3.reverse(lon + dx, lat + dy, 5, 0.5), w4.reverse(lon + dx, lat + dy, 5, 0.5));
+            assert!(!h4.is_empty());
+            assert_eq!(w3.photon_json(&h3, ""), w4.photon_json(&h4, ""), "reverse at street {i} + ({dx}, {dy})");
+        }
+    }
+    assert!(house_ids >= 40, "{house_ids} answers with a house's OSM id");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A v4 shard damaged on disk in what this layout added: the tables checked on opening are refused, what is
+/// only read later (a block of street lines, the house offsets of a cold block, cut sections) reads as nothing.
+#[test]
+fn a_damaged_v4_layout_is_refused_or_read_as_nothing() {
+    use tachyon::format::{Sec, Shard};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-v4-compact-damaged", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = std::fs::read(compact_shard(&dir, 4)).unwrap();
+    let n_ents = Shard::open(&dir.join("v4.idx")).unwrap().n_ents;
+    let open = |name: &str, f: &[u8]| {
+        let d = dir.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("at.idx"), f).unwrap();
+        (Shard::open(&d.join("at.idx")), d)
+    };
+    let refused = |name: &str, f: &[u8], why: &str| match open(name, f).0 {
+        Ok(_) => panic!("{name}: opened"),
+        Err(e) => assert!(e.contains(why), "{name}: {e}"),
+    };
+    let put_word = |f: &mut [u8], at: usize, v: u64| f[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    let word = |f: &[u8], at: usize| u64::from_le_bytes(f[at..at + 8].try_into().unwrap());
+    // reads everything this layout added, and answers questions
+    let read_all = |name: &str, f: &[u8]| {
+        let (s, d) = open(name, f);
+        let s = s.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (mut lines, mut ids, mut pts) = (0, 0, Vec::new());
+        for id in 0..s.n_ents {
+            let e = s.ent(id);
+            s.geom(id, e.x, e.y, &mut pts, |_| lines += 1);
+            s.nums(&e, |_, _| true);
+            for k in 0..e.nnum.min(8) {
+                ids += usize::from(s.num_osm(id, k).is_some());
+                s.num_osm_ent(&e, k);
+            }
+        }
+        let w = World::open(&d).unwrap();
+        for i in 0..70u32 {
+            let (lon, lat) = (16.30 + (i % 10) as f64 * 0.004, 48.18 + (i / 10) as f64 * 0.003);
+            w.photon_json(&w.reverse(lon, lat, 5, 0.5), "");
+        }
+        (lines, ids)
+    };
+    let (all_lines, all_ids) = read_all("good", &good);
+    assert!(all_lines > 56 && all_ids > 90);
+
+    // a v4 shard of the layout before (no revision in its meta, or another one)
+    let (_, meta, meta_len) = section_of(&good, Sec::Meta);
+    let at = meta + good[meta..meta + meta_len].windows(8).position(|w| w == b"\"rev\":1}").expect("rev in meta");
+    let mut f = good.clone();
+    f[at + 6] = b'0';
+    refused("rev-0", &f, "layout revision 0");
+    f[at + 6] = b'2';
+    refused("rev-2", &f, "layout revision 2");
+
+    // the block index of the street lines
+    let (geom_off_dir, geom_off, geom_off_len) = section_of(&good, Sec::GeomOff);
+    let (geom_dir, geom, geom_len) = section_of(&good, Sec::GeomData);
+    assert!(geom_off_len >= 24);
+    let mut f = good.clone();
+    let (a, b) = (word(&f, geom_off), word(&f, geom_off + 8));
+    put_word(&mut f, geom_off, b);
+    put_word(&mut f, geom_off + 8, a);
+    refused("geom-order", &f, "GeomOff blocks out of order");
+    let mut f = good.clone();
+    put_word(&mut f, geom_off + 8, b & !0xffff_ffff | (geom_len as u64 + 1));
+    refused("geom-bounds", &f, "GeomOff offset out of bounds");
+    let mut f = good.clone();
+    put_word(&mut f, geom_off_dir + 16, geom_off_len as u64 - 4);
+    refused("geom-cut-table", &f, "not aligned");
+    let mut f = good.clone();
+    put_word(&mut f, geom_dir + 16, geom_len as u64 / 2);
+    refused("geom-cut-data", &f, "GeomOff offset out of bounds");
+
+    // the head of the first block of street lines: a length past the section, then bytes of every kind
+    let mut f = good.clone();
+    f[geom..geom + 5].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x7f]);
+    let (lines, ids) = read_all("geom-head-long", &f);
+    assert!(lines < all_lines && lines > 0 && ids == all_ids, "{lines} of {all_lines}");
+    for fill in [0x00u8, 0x01, 0x7f, 0x80, 0xff] {
+        let mut f = good.clone();
+        f[geom..geom + 64.min(geom_len)].fill(fill);
+        read_all(&format!("geom-fill-{fill:02x}"), &f);
+        // (and the last block, to the section's end)
+        let last = (word(&good, geom_off + geom_off_len - 8) & 0xffff_ffff) as usize;
+        let mut f = good.clone();
+        f[geom + last..geom + geom_len].fill(fill);
+        read_all(&format!("geom-tail-{fill:02x}"), &f);
+    }
+
+    // house OSM ids and house numbers cut short: the offsets of the cold records point past the end
+    let (osm_dir, _, osm_len) = section_of(&good, Sec::NumOsmData);
+    for keep in [0, 1, osm_len / 2] {
+        let mut f = good.clone();
+        put_word(&mut f, osm_dir + 16, keep as u64);
+        let (lines, ids) = read_all(&format!("osm-cut-{keep}"), &f);
+        assert!(lines == all_lines && ids < all_ids && (keep < 2) == (ids == 0), "{ids} of {all_ids} with {keep} bytes");
+    }
+    let (num_dir, _, num_len) = section_of(&good, Sec::NumData);
+    for keep in [0, 1, num_len / 2] {
+        let mut f = good.clone();
+        put_word(&mut f, num_dir + 16, keep as u64);
+        read_all(&format!("num-cut-{keep}"), &f);
+    }
+
+    // the cold records, with the house offsets at the head of a block: read without a panic
+    let (_, cold, cold_len) = section_of(&good, Sec::EntCold);
+    for fill in [0x00u8, 0x01, 0x7f, 0x80, 0xff] {
+        let mut f = good.clone();
+        f[cold..cold + cold_len].fill(fill);
+        let (s, _) = open(&format!("cold-fill-{fill:02x}"), &f);
+        let s = s.unwrap();
+        for id in 0..n_ents {
+            let e = s.ent(id);
+            s.nums(&e, |_, _| true);
+            for k in 0..e.nnum.min(8) {
+                s.num_osm(id, k);
+                s.num_osm_ent(&e, k);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

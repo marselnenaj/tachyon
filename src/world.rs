@@ -1262,7 +1262,7 @@ impl World {
                 put_id(&mut out, &mut first, "name", name, &mut buf);
             }
             let hit_osm = if h.num != NONE {
-                s.num_osm(h.ent, h.num)
+                s.num_osm_ent(&e, h.num)
             } else if e.osm_id > 0 {
                 Some((e.osm_type, e.osm_id))
             } else {
@@ -1413,7 +1413,7 @@ impl World {
                 }
             }
             let hit_osm = if h.num != NONE {
-                s.num_osm(h.ent, h.num)
+                s.num_osm_ent(&e, h.num)
             } else if e.osm_id > 0 {
                 Some((e.osm_type, e.osm_id))
             } else {

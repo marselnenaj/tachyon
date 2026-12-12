@@ -22,6 +22,14 @@ pub const FC_BLOCK: usize = 16;
 pub const ENT_BLOCK: usize = 8;
 /// Hot rows and cold records (v4) are addressed in blocks of this many.
 pub const HOT_BLOCK: usize = 16;
+/// Street lines (v4) are addressed in blocks of this many streets.
+pub const GEOM_BLOCK: usize = 16;
+/// The layout of a v4 shard this build writes and reads (`Meta::rev`). 1: house OSM ids are found through the
+/// cold record (no `NumOsmOff`), house number offsets count from a base at the head of the cold block, and
+/// `GeomOff` has one entry a block of `GEOM_BLOCK` streets.
+pub const V4_REV: u8 = 1;
+/// No offset: an entry without house OSM ids (`Ent::num_osm_off`).
+pub const NONE_OFF: u64 = u64::MAX;
 /// Coordinates are kept in units of 1e-5 degrees (about a metre).
 pub const UNIT: f64 = 1e5;
 /// The grid's cells are this many units wide: 0.01 degrees, about a kilometre.
@@ -122,6 +130,9 @@ pub struct Meta {
     /// the field widths of the hot rows (v4)
     #[serde(default)]
     pub hot: Hot,
+    /// the layout revision of a v4 shard (`V4_REV`); 0 in a v3 shard and in the first v4 shards
+    #[serde(default)]
+    pub rev: u8,
 }
 
 /* ------------------------------------------------------------------------------------------------ varints */
@@ -704,6 +715,9 @@ pub struct Ent<'a> {
     /// before that `nnum` says only whether there are any
     pub num_off: u64,
     pub nnum: u32,
+    /// where the OSM ids of its house numbers begin in `NumOsmData` (v4, once the cold record is read), or
+    /// `NONE_OFF`: none are stored, or a v3 shard, which finds them by the entry's number (`Shard::num_osm`)
+    pub num_osm_off: u64,
 }
 /// An extent of a v4 shard around the point (`x`, `y`): how far west, with a bit that says whether north, east
 /// and south follow (a point's extent is one byte).
@@ -1022,6 +1036,13 @@ impl Shard {
         if v4 && [h.class, h.adm, h.x, h.y, h.word].iter().any(|w| !(1..=4).contains(w)) {
             return Err(format!("{}: hot row field widths out of range ({h:?})", path.display()));
         }
+        if v4 && meta.rev != V4_REV {
+            return Err(format!(
+                "{}: a format 4 shard of layout revision {}, this version reads revision {V4_REV}: build it again",
+                path.display(),
+                meta.rev
+            ));
+        }
         let (wc, wa, wx, wy) = (h.class as usize, h.adm as usize, h.x as usize, h.y as usize);
         let o_adm = Hot::FIXED + wc;
         let hot = [wc, wa, wx, wy, h.word as usize, o_adm, o_adm + wa, o_adm + wa + wx, h.row()];
@@ -1097,10 +1118,16 @@ impl Shard {
             check_u64("EntBlocks", Sec::EntBlocks, Sec::EntData, ne.div_ceil(ENT_BLOCK), 0)?;
         }
         let geom_len = self.s(Sec::GeomData).len();
+        let mut prev = None;
         for &entry in cast::<u64>(self.s(Sec::GeomOff)) {
             if (entry & 0xffff_ffff) as usize > geom_len {
                 return Err(format!("{}: GeomOff offset out of bounds", path.display()));
             }
+            // (v4: one entry a block of streets, found by its first street: the blocks are in order)
+            if self.v4 && prev.is_some_and(|p: u64| p >> 32 >= entry >> 32 || p & 0xffff_ffff > entry & 0xffff_ffff) {
+                return Err(format!("{}: GeomOff blocks out of order", path.display()));
+            }
+            prev = Some(entry);
         }
         let num_osm_len = self.s(Sec::NumOsmData).len();
         for &entry in cast::<u64>(self.s(Sec::NumOsmOff)) {
@@ -1366,8 +1393,17 @@ impl Shard {
             e.hnr = (get(b, &mut p) as u32).wrapping_sub(1);
         }
         if flags & F_NUM != 0 {
-            e.num_off = get(b, &mut p);
+            // (a block with house numbers begins with where its first street's numbers and OSM ids are; its
+            // streets count from there)
+            let mut h = offs[e.id as usize / HOT_BLOCK] as usize;
+            let num_base = get(b, &mut h);
+            let osm_base = get(b, &mut h);
+            e.num_off = num_base.wrapping_add(get(b, &mut p));
             e.nnum = get(b, &mut p) as u32;
+            e.num_osm_off = match get(b, &mut p) {
+                0 => NONE_OFF,
+                v => osm_base.wrapping_add(v - 1),
+            };
         }
     }
     /// Two-stage software prefetch for ascending candidate scoring: warms `EntBlocks` for `far_id` and
@@ -1426,7 +1462,8 @@ impl Shard {
         let b = data;
         let flags = b[p];
         p += 1;
-        let mut e = Ent { kind: flags & 3, joined: flags & F_JOINED != 0, flags, cold: true, id, ..Default::default() };
+        let mut e =
+            Ent { kind: flags & 3, joined: flags & F_JOINED != 0, flags, cold: true, id, num_osm_off: NONE_OFF, ..Default::default() };
         e.class = get(b, &mut p) as u32;
         e.name = get(b, &mut p) as u32;
         e.adm = (get(b, &mut p) as u32).wrapping_sub(1);
@@ -1515,7 +1552,8 @@ impl Shard {
         let mut full = *e;
         self.ent_cold(&mut full);
         let e = &full;
-        let b = &self.s(Sec::NumData)[e.num_off as usize..];
+        // (a cold record of a damaged file may point outside the section: such a street has no numbers)
+        let Some(b) = usize::try_from(e.num_off).ok().and_then(|at| self.s(Sec::NumData).get(at..)) else { return };
         let mut p = 0;
         let (mut n, mut x, mut y) = (0u32, e.x, e.y);
         for i in 0..e.nnum {
@@ -1555,6 +1593,12 @@ impl Shard {
     /// OpenStreetMap `(osm_type, osm_id)` of a street's `num_idx`-th house number, if stored.
     /// Returns `None` on older shards without `NumOsmData` or for register-only house numbers.
     pub fn num_osm(&self, id: u32, num_idx: u32) -> Option<(u8, u64)> {
+        if let Some(h) = self.hot_view() {
+            if id >= self.n_ents {
+                return None;
+            }
+            return self.num_osm_ent(&h.ent_hot(id, None).0, num_idx);
+        }
         let idx: &[u64] = cast(self.s(Sec::NumOsmOff));
         if idx.is_empty() {
             return None;
@@ -1564,11 +1608,30 @@ impl Shard {
         if (entry >> 32) as u32 != id {
             return None;
         }
-        let data = self.s(Sec::NumOsmData);
-        let mut p = (entry as u32) as usize;
-        if p >= data.len() {
+        self.num_osm_at(entry & 0xffff_ffff, num_idx)
+    }
+    /// As `num_osm`, of an entry already read. In a v4 shard its cold record says where the street's OSM ids
+    /// are (it is read here if the entry has only its hot row), so nothing is searched; a v3 shard looks the
+    /// entry up in `NumOsmOff`.
+    pub fn num_osm_ent(&self, e: &Ent, num_idx: u32) -> Option<(u8, u64)> {
+        if !self.v4 {
+            return self.num_osm(e.id, num_idx);
+        }
+        if e.nnum == 0 {
             return None;
         }
+        let mut full = *e;
+        self.ent_cold(&mut full);
+        if full.num_osm_off == NONE_OFF || num_idx >= full.nnum {
+            return None;
+        }
+        self.num_osm_at(full.num_osm_off, num_idx)
+    }
+    /// The `num_idx`-th of the house OSM ids that begin at `off` in `NumOsmData`.
+    fn num_osm_at(&self, off: u64, num_idx: u32) -> Option<(u8, u64)> {
+        let data = self.s(Sec::NumOsmData);
+        // (an offset of a damaged file may point outside the section)
+        let mut p = usize::try_from(off).ok().filter(|&p| p < data.len())?;
         let mut prev = [0i64; 4];
         for k in 0..=num_idx {
             if p >= data.len() {
@@ -1657,23 +1720,40 @@ impl Shard {
     pub fn cover(&self) -> &[u8] {
         self.s(Sec::Cover)
     }
+    /// Where the lines of street `id` begin in `GeomData`, if it has any.
+    #[inline]
+    fn geom_at(&self, id: u32) -> Option<usize> {
+        let idx: &[u64] = cast(self.s(Sec::GeomOff));
+        if !self.v4 {
+            // one entry a street
+            let &entry = idx.get(idx.partition_point(|&v| (v >> 32) < id as u64))?;
+            return ((entry >> 32) as u32 == id).then_some((entry as u32) as usize);
+        }
+        // one entry a block of `GEOM_BLOCK` streets: its first street and where the block begins. A block is the
+        // length of its head, then for every street after the first how far its number is from the street
+        // before and how long that street's lines are, then the lines of its streets one after the other.
+        let data = self.s(Sec::GeomData);
+        let &entry = idx.get(idx.partition_point(|&v| (v >> 32) <= id as u64).checked_sub(1)?)?;
+        let mut p = (entry as u32) as usize;
+        let head = get(data, &mut p) as usize;
+        // (in a damaged file the head may reach past the section, or say nothing true: the walk stays inside
+        // it and ends after a block's worth of streets)
+        let end = p.checked_add(head).filter(|&end| end <= data.len())?;
+        let (mut cur, mut at) = (entry >> 32, end);
+        for _ in 1..GEOM_BLOCK {
+            if cur >= id as u64 || p >= end {
+                break;
+            }
+            cur = cur.wrapping_add(get(data, &mut p));
+            at = at.checked_add(get(data, &mut p) as usize)?;
+        }
+        (cur == id as u64).then_some(at)
+    }
     /// Simplified polylines of a street (each polyline as `(x, y)` in units of 1e-5 degrees).
     /// Returns true if the street had stored geometry.
     pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, mut each: impl FnMut(&[(i32, i32)])) -> bool {
-        let idx: &[u64] = cast(self.s(Sec::GeomOff));
-        if idx.is_empty() {
-            return false;
-        }
-        let pos = idx.partition_point(|&v| (v >> 32) < id as u64);
-        let Some(&entry) = idx.get(pos) else { return false };
-        if (entry >> 32) as u32 != id {
-            return false;
-        }
         let data = self.s(Sec::GeomData);
-        let mut p = (entry as u32) as usize;
-        if p >= data.len() {
-            return false;
-        }
+        let Some(mut p) = self.geom_at(id).filter(|&p| p < data.len()) else { return false };
         let n_lines = get(data, &mut p) as usize;
         for _ in 0..n_lines.min(64) {
             let n_pts = get(data, &mut p) as usize;
@@ -1832,6 +1912,7 @@ impl<'a> HotView<'a> {
             cold_rel,
             ext_off: 0,
             id,
+            num_osm_off: NONE_OFF,
             ..Default::default()
         };
         let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
