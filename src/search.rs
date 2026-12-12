@@ -57,6 +57,8 @@ pub struct Query {
     pub zoom: Option<f64>,
     /// optional Photon `osm_tag` / `layer` / `country` filter applied inside search scoring
     pub filter: Option<Arc<Filter>>,
+    /// opt-in linear interpolation between bracketing house numbers when an exact number is unmapped
+    pub interpolate: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,9 +67,19 @@ pub struct Hit {
     pub ent: u32,
     /// which of the street's house numbers, or NONE
     pub num: u32,
+    /// interpolated numeric house number (0 when not interpolated)
+    pub interp: u32,
     pub score: f32,
     pub x: i32,
     pub y: i32,
+}
+
+impl Hit {
+    /// True when this hit represents a house number on a street (exact or interpolated).
+    #[inline]
+    pub fn is_street_house(&self) -> bool {
+        self.num != NONE || self.interp != 0
+    }
 }
 
 // the dictionary words of this query, by word number: how well each query word means it
@@ -595,7 +607,7 @@ pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (V
     out
 }
 
-type WordsEntry = (u32, std::rc::Rc<Vec<String>>, Option<usize>);
+type WordsEntry = (u64, std::rc::Rc<Vec<String>>, Option<usize>);
 struct WordsSlot {
     q: String,
     comma_at: Option<usize>,
@@ -607,33 +619,32 @@ struct WordsCache {
 }
 struct ParsedCache {
     q: String,
-    plain: Option<std::rc::Rc<text::Parsed>>,
-    nl: Option<std::rc::Rc<text::Parsed>>,
+    slots: [Option<std::rc::Rc<text::Parsed>>; text::PostcodeMode::COUNT],
 }
 
 thread_local! {
     /// Cached word splits for the active query: holds up to 4 inputs so `p.q` and `parsed.text`
     /// do not evict each other across shards of a multi-shard query.
     static WORDS: RefCell<WordsCache> = const { RefCell::new(WordsCache { slots: Vec::new(), next: 0 }) };
-    static PARSED: RefCell<ParsedCache> = const { RefCell::new(ParsedCache { q: String::new(), plain: None, nl: None }) };
+    static PARSED: RefCell<ParsedCache> = const { RefCell::new(ParsedCache { q: String::new(), slots: [const { None }; text::PostcodeMode::COUNT] }) };
 }
 
 /// `text::parse_for`, remembered for the last query of this thread.
-pub fn parse_of(q: &str, nl_postcodes: bool) -> std::rc::Rc<text::Parsed> {
+pub fn parse_of(q: &str, mode: text::PostcodeMode) -> std::rc::Rc<text::Parsed> {
     PARSED.with(|c| {
         let mut c = c.borrow_mut();
         if c.q != q || c.q.is_empty() {
             c.q.clear();
             c.q.push_str(q);
-            c.plain = None;
-            c.nl = None;
+            c.slots = [const { None }; text::PostcodeMode::COUNT];
         }
-        let slot = if nl_postcodes { &mut c.nl } else { &mut c.plain };
-        slot.get_or_insert_with(|| std::rc::Rc::new(text::parse_for(q, nl_postcodes))).clone()
+        c.slots[mode as usize]
+            .get_or_insert_with(|| std::rc::Rc::new(text::parse_for(q, mode)))
+            .clone()
     })
 }
 
-fn words_cached(q: &str, comma_at: Option<usize>, langs: u32) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
+fn words_cached(q: &str, comma_at: Option<usize>, langs: u64) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
     const CAP: usize = 4;
     WORDS.with(|c| {
         let mut c = c.borrow_mut();
@@ -664,7 +675,7 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u32) -> (std::rc::Rc<Ve
     })
 }
 
-fn split_words_at(q: &str, comma_at: Option<usize>, langs: u32) -> (Vec<String>, Option<usize>) {
+fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64) -> (Vec<String>, Option<usize>) {
     match comma_at {
         Some(at) => {
             let mut w = text::words(&q[..at], langs);
@@ -677,7 +688,7 @@ fn split_words_at(q: &str, comma_at: Option<usize>, langs: u32) -> (Vec<String>,
 }
 
 /// `text::words`, remembered for the current query of this thread.
-pub fn words_of(q: &str, langs: u32) -> std::rc::Rc<Vec<String>> {
+pub fn words_of(q: &str, langs: u64) -> std::rc::Rc<Vec<String>> {
     words_cached(q, None, langs).0
 }
 
@@ -705,7 +716,7 @@ fn word_in_dict(dict: crate::format::Fc<'_>, w: &str, prefix: bool) -> bool {
 fn split_compound_words<'a>(
     s: &Shard,
     words: &[&'a str],
-    langs: u32,
+    langs: u64,
     after_comma_mask: u32,
     last_text: bool,
     mode: SplitMode,
@@ -795,7 +806,7 @@ fn merge_split_hits(base: &mut Vec<Hit>, extra: Vec<Hit>, limit: usize) {
 /// e.g. `"Maria Theresienstraße"`) is a splittable compound whose stem exists in `s`, and either the top hit is
 /// weak (`score < 4.0`) or only a single rare street matched (`hits.len() == 1 && post_bytes < 64`). Normal
 /// `<street> <city>` queries have their compound at `words[0]` and return `false` without touching the dictionary.
-fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u32) -> bool {
+fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u64) -> bool {
     if hits.len() > 2 || langs & (text::DE | text::NL) == 0 || words.len() < 2 {
         return false;
     }
@@ -913,7 +924,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // House numbers are read from the query as typed, so "4/2" and "12-14" stay one house number: its digits and
     // letters, and how many of them are the leading number. A number inside a name ("国道266号", "US-101") is a
     // word of the text like any other.
-    let parsed = parse_of(&p.q, s.meta.cc == "nl");
+    let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs);
     let syn = &s.meta.synonyms;
@@ -1938,6 +1949,7 @@ fn run(
 
         // ---- house numbers and postcodes
         let mut num = NONE;
+        let mut interp = 0u32;
         let (mut hx, mut hy) = (e.x, e.y);
         let mut missing = 0;
         // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
@@ -1974,11 +1986,19 @@ fn run(
             let digits = *digits;
             let typing = !last_text && k == nums.len() - 1;
             if digits == 0 {
-                // a UK (`EC3R 7LP`, 3-char inward tail) or NL (`3521 CB`, 2-char letter tail) postcode
-                // (`text::parse_for` gives it no leading digits): a full one names a few dozen houses, and its
-                // district a few streets, so an entry in another district is rejected or penalized. Many entries
-                // carry no postcode: they neither gain nor lose. A house number is never read from it.
-                let tail = if q.len() == 6 && q.as_bytes()[..4].iter().all(u8::is_ascii_digit) { 2 } else { 3 };
+                // Country-shaped postcode (`text::parse_for` gives it no leading digits):
+                // UK (`EC3R 7LP`, 3-char inward), NL (`3521 CB`, 2-char letter tail), CA (`K1A 0B1`, 3-char LDU),
+                // IE Eircode (`D02 X285`, 4-char unique ID after 3-char routing key), PL/CZ/SK/SE (`31019`, 3-char
+                // local tail), PT (`1000001`, 3-char tail), BR (`01310100`, 3-char tail).
+                // A house number is never read from it; entries without a postcode neither gain nor lose.
+                let qb = q.as_bytes();
+                let tail = if qb.len() == 6 && qb[..4].iter().all(u8::is_ascii_digit) {
+                    2
+                } else if qb.len() == 7 && qb[0].is_ascii_alphabetic() && qb[1].is_ascii_digit() {
+                    4
+                } else {
+                    3
+                };
                 area_named = true;
                 if postcode.is_empty() {
                 } else if postcode == q.as_str() {
@@ -2004,9 +2024,14 @@ fn run(
                 score += 0.5;
                 continue;
             }
-            if allow_street_house && num == NONE && e.nnum > 0 {
+            if allow_street_house && num == NONE && interp == 0 && e.nnum > 0 {
                 let lead: u32 = q[..digits].parse().unwrap_or(u32::MAX);
                 let rest = &q[digits..];
+                let want_interp = p.interpolate && !typing && rest.is_empty() && lead > 0 && lead < u32::MAX && e.nnum >= 2;
+                let mut same_lo: Option<(u32, i32, i32)> = None;
+                let mut same_hi: Option<(u32, i32, i32)> = None;
+                let mut any_lo: Option<(u32, i32, i32)> = None;
+                let mut any_hi: Option<(u32, i32, i32)> = None;
                 // the number itself, else one that begins with it ("12-16", "12a"), else a range on the house
                 // that holds it ("5" of "3-5", "7" of "3-9" on the same side), else, while it is still being
                 // typed, the first that begins so ("12" of "121")
@@ -2031,9 +2056,25 @@ fn run(
                         if found.is_none() && !block && in_range(h.rest, h.n, lead) {
                             found = Some((i, 0.8, h.x, h.y));
                         }
+                        if want_interp && h.n > 0 {
+                            any_lo = Some((h.n, h.x, h.y));
+                            if (h.n & 1) == (lead & 1) {
+                                same_lo = Some((h.n, h.x, h.y));
+                            }
+                        }
                     } else if typing && found.is_none() {
                         if norm_num(&h.text()).starts_with(q.as_str()) {
                             found = Some((i, 0.6, h.x, h.y));
+                            return false;
+                        }
+                    } else if want_interp && found.is_none() {
+                        if any_hi.is_none() {
+                            any_hi = Some((h.n, h.x, h.y));
+                        }
+                        if same_hi.is_none() && (h.n & 1) == (lead & 1) {
+                            same_hi = Some((h.n, h.x, h.y));
+                        }
+                        if same_lo.is_none() || same_hi.is_some() {
                             return false;
                         }
                     } else if !typing {
@@ -2046,6 +2087,24 @@ fn run(
                     (hx, hy) = (x, y);
                     score += if street_typo { bonus * 0.4 } else { bonus };
                     continue;
+                }
+                if want_interp {
+                    type NumPt = (u32, i32, i32);
+                    let bracket = |lo: Option<NumPt>, hi: Option<NumPt>| -> Option<(NumPt, NumPt)> {
+                        let (l, h) = (lo?, hi?);
+                        let span = h.0.saturating_sub(l.0);
+                        let dx = (h.1 as i64 - l.1 as i64).abs();
+                        let dy = (h.2 as i64 - l.2 as i64).abs();
+                        (span > 0 && span <= 100 && dx <= 200_000 && dy <= 200_000).then_some((l, h))
+                    };
+                    if let Some((lo, hi)) = bracket(same_lo, same_hi).or_else(|| bracket(any_lo, any_hi)) {
+                        let t = (lead - lo.0) as f64 / (hi.0 - lo.0) as f64;
+                        hx = (lo.1 as f64 + t * (hi.1 - lo.1) as f64).round() as i32;
+                        hy = (lo.2 as f64 + t * (hi.2 - lo.2) as f64).round() as i32;
+                        interp = lead;
+                        score += if street_typo { 0.2 } else { 0.5 };
+                        continue;
+                    }
                 }
             }
             if e.hnr != NONE && eq_norm_num(s.strs().get(e.hnr, &mut buf), q) {
@@ -2090,15 +2149,16 @@ fn run(
                 continue;
             }
         }
+        let is_house = num != NONE || interp != 0;
         if has_filter {
-            let kept = if num != NONE { allow_houses && cc_ok } else { entry_ok };
+            let kept = if is_house { allow_houses && cc_ok } else { entry_ok };
             if !kept {
                 continue;
             }
         }
         if missing > 0 {
             // a number the street does not have: the street itself, further down
-            score -= if num != NONE {
+            score -= if is_house {
                 0.2
             } else if e.nnum > 0 {
                 0.5
@@ -2109,7 +2169,7 @@ fn run(
         if let Some((lon, lat, kx, kind_scale)) = pos_geo {
             // near the centre of the map first: use exact house coordinates for houses, and nearest point on the
             // bounding box for streets so long highways/avenues are not penalized by a far centroid
-            let (px, py) = if num != NONE {
+            let (px, py) = if is_house {
                 (hx as f64 / UNIT, hy as f64 / UNIT)
             } else if e.kind == 1 {
                 if let Some([w, n, ea, s]) = hot.map_or(e.ext, |h| h.street_ext(&e)) {
@@ -2130,7 +2190,7 @@ fn run(
         }
         // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
         let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
-        hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, hit_name, e.kind));
+        hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind));
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {
@@ -2170,10 +2230,10 @@ fn run(
         for &(h, name, kind) in slice {
             let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };
             let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
-            if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
+            if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == !h.is_street_house() && near_hit(k)) {
                 continue;
             }
-            kept.push((name, h.num, h.x, h.y, kind));
+            kept.push((name, if h.is_street_house() { 0 } else { NONE }, h.x, h.y, kind));
             out.push(h);
             if out.len() >= p.limit {
                 return true;
@@ -2222,7 +2282,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let langs = s.effective_langs();
     let all = words_of(q_str, langs);
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
-    let parsed = parse_of(q_str, s.meta.cc == "nl");
+    let parsed = parse_of(q_str, text::PostcodeMode::from_cc(&s.meta.cc));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs);
     let syn = &s.meta.synonyms;
@@ -2413,7 +2473,13 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         String::new()
     };
     let mut postcode_match: Option<&'static str> = None;
-    let mut housenumber_match: Option<&'static str> = if hit.num != NONE { Some("exact") } else { None };
+    let mut housenumber_match: Option<&'static str> = if hit.num != NONE {
+        Some("exact")
+    } else if hit.interp != 0 {
+        Some("interpolated")
+    } else {
+        None
+    };
     let mut unmatched_num = false;
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
@@ -2471,7 +2537,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     if matches!(postcode_match, Some("exact" | "prefix" | "leading_zero")) {
         push_field("postcode");
     }
-    if housenumber_match == Some("exact") {
+    if matches!(housenumber_match, Some("exact" | "interpolated")) {
         push_field("housenumber");
     } else if unmatched_num && housenumber_match.is_none() {
         housenumber_match = Some("missing");

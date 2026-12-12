@@ -182,6 +182,7 @@ pub unsafe extern "C" fn tachyon_search(
             typos: true,
             zoom: zoom_opt,
             filter: filter.clone(),
+            interpolate: false,
         };
         let mut hits = w.search(&p);
         if let Some(flt) = filter.as_deref() {

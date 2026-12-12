@@ -113,7 +113,7 @@ impl Hot {
 pub struct Meta {
     /// ISO country code in lower case, or "world" for the shard of places known everywhere
     pub cc: String,
-    pub langs: u32,
+    pub langs: u64,
     pub built: String,
     pub data_date: String,
     pub sources: Vec<String>,
@@ -1270,7 +1270,7 @@ impl Shard {
     /// expand-only street abbreviation rules for `meta.cc` so existing shards built with `langs = 0` work
     /// without rebuilding (#45).
     #[inline]
-    pub fn effective_langs(&self) -> u32 {
+    pub fn effective_langs(&self) -> u64 {
         self.meta.langs | (crate::text::country_langs(&self.meta.cc) & crate::text::EXPAND_ONLY_LANGS)
     }
     /// Whether `w` is a canonical target of a custom `--street-synonyms` entry in this shard.

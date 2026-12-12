@@ -7,8 +7,10 @@
 //!                 [--txt-separator tab] [--txt-mapping map.json] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
 //!                 [--warm at,de | --no-warm] [--queue-ms 250] [--answer-cache-mb 0]
-//!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--repeat 5] <words...>
+//!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--interpolate] [--repeat 5] <words...>
 //!   tachyon reverse --data <dir or shard> --at lon,lat
+//!   tachyon batch --data <dir or shard> --in <file.csv|file.tsv|-> --out <out.csv|-> [--col q] [--lon-col lon] [--lat-col lat]
+//!                 [--sep auto|comma|tab|semicolon] [--lang en] [--threads 4] [--interpolate] [--reverse] [--radius-km 1.0]
 //!   tachyon check --data <dir or shard> --expect <file>   exit 1 unless every line's first answer is as expected
 //!   tachyon load  --at host:port --paths <file> --clients 8 --seconds 10   a load generator for the benchmark
 //!   tachyon load  --at host:port --schedule <file> --out <file> [--connections 256] [--give-up-ms 10000] [--session]
@@ -19,7 +21,7 @@
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tachyon::build::{number_batch, Builder, Kind, LocalBatch, Place};
-use tachyon::{dump, format, load, osm, register_at, search, serve, text, txt, world};
+use tachyon::{batch, dump, format, load, osm, register_at, search, serve, text, txt, world};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -873,7 +875,7 @@ fn main() {
                     i += 2;
                     continue;
                 }
-                if !matches!(args[i].as_str(), "--json" | "--debug") {
+                if !matches!(args[i].as_str(), "--json" | "--debug" | "--interpolate") {
                     q.push(args[i].clone());
                 }
                 i += 1;
@@ -887,6 +889,7 @@ fn main() {
                 typos: true,
                 zoom: arg(&args, "--zoom").and_then(|v| v.parse().ok()),
                 filter: None,
+                interpolate: flag(&args, "--interpolate"),
             };
             let mut took = std::time::Duration::MAX;
             let mut hits = Vec::new();
@@ -964,6 +967,7 @@ fn main() {
                     typos: true,
                     zoom: None,
                     filter: None,
+                    interpolate: false,
                 };
                 let first = w.search(&p).first().map(|h| line(&w, h)).unwrap_or_default();
                 let ok = text::fold(&first).contains(&text::fold(f[2]));
@@ -974,8 +978,53 @@ fn main() {
             }
             std::process::exit(if bad > 0 { 1 } else { 0 });
         }
+        "batch" => {
+            let w = open();
+            let input = arg(&args, "--in").unwrap_or_else(|| "-".into());
+            let output = arg(&args, "--out").unwrap_or_else(|| "-".into());
+            let sep = match arg(&args, "--sep").as_deref() {
+                None | Some("auto") => None,
+                Some("comma" | ",") => Some(b','),
+                Some("tab" | "tsv" | "\\t") => Some(b'\t'),
+                Some("semicolon" | ";") => Some(b';'),
+                Some(other) => {
+                    eprintln!("unknown --sep {other:?} (use auto, comma, tab, or semicolon)");
+                    std::process::exit(2);
+                }
+            };
+            let opts = batch::BatchOpts {
+                col: arg(&args, "--col"),
+                lon_col: arg(&args, "--lon-col"),
+                lat_col: arg(&args, "--lat-col"),
+                sep,
+                lang: arg(&args, "--lang").unwrap_or_default(),
+                threads: arg(&args, "--threads").and_then(|v| v.parse().ok()).unwrap_or(0),
+                interpolate: flag(&args, "--interpolate"),
+                reverse: flag(&args, "--reverse"),
+                radius_km: arg(&args, "--radius-km").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            };
+            match batch::run_files(&w, &input, &output, &opts) {
+                Ok(st) => {
+                    let pct = if st.rows > 0 { st.matched as f64 * 100.0 / st.rows as f64 } else { 0.0 };
+                    let rps = if st.elapsed_secs > 0.0 { st.rows as f64 / st.elapsed_secs } else { 0.0 };
+                    eprintln!(
+                        "batch: {} rows, {} matched ({:.1}%){}, {:.0} rows/s in {:.2} s",
+                        st.rows,
+                        st.matched,
+                        pct,
+                        if st.interpolated > 0 { format!(", {} interpolated", st.interpolated) } else { String::new() },
+                        rps,
+                        st.elapsed_secs
+                    );
+                }
+                Err(e) => {
+                    eprintln!("batch: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {
-            eprintln!("tachyon build | serve | query | reverse | check | info   (see the README)");
+            eprintln!("tachyon build | serve | query | reverse | batch | check | info   (see the README)");
             std::process::exit(2);
         }
     }
@@ -990,6 +1039,8 @@ fn line(w: &world::World, h: &search::Hit) -> String {
         if let Some(n) = s.num(&e, h.num) {
             out = format!("{out} {}", n.0);
         }
+    } else if h.interp != 0 {
+        out = format!("{out} ~{}", h.interp);
     }
     let class = s.class(e.class);
     let mut parts = vec![s.str(e.postcode).unwrap_or_default()];

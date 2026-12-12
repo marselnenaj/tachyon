@@ -59,7 +59,7 @@ fn world_in(name: &str, format: u8) -> World {
 }
 
 fn first(w: &World, q: &str, at: Option<(f64, f64)>) -> String {
-    let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+    let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
     let hits = w.search(&p);
     let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
     let p = &json["features"][0]["properties"];
@@ -112,7 +112,7 @@ fn a_shard_of_the_format_before_holds_and_answers_the_same() {
     }
     for q in ["Wien", "Mariahilfer Straße 120", "Mariahilfer 12", "Thaliastraße 40", "Apotheke", "Athens", "Ερμού", "東京タワー", "Graz"] {
         for at in [None, WIEN] {
-            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
             assert_eq!(old.photon_json(&old.search(&p), "en"), new.photon_json(&new.search(&p), "en"), "{q}");
         }
     }
@@ -156,7 +156,7 @@ fn a_damaged_hot_row_reads_as_an_entry_without_words() {
     }
     for q in ["Wien", "Mariahilfer Straße 120", "Thaliastraße 40", "Apotheke", "Athens", "東京タワー"] {
         for at in [None, WIEN] {
-            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
             w.photon_json(&w.search(&p), "en");
         }
     }
@@ -303,7 +303,7 @@ fn writes_the_same_json_as_the_tree_did() {
     let w = world("json");
     for q in ["Wien", "Mariahilfer Straße 120", "Mariahilfer Straße 14", "Apotheke", "Αθήνα", "東京タワー", "Graz", "Thaliastraße 3"] {
         for at in [WIEN, None] {
-            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 10, bbox: None, typos: true, zoom: None, filter: None };
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 10, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
             let hits = w.search(&p);
             for lang in ["", "en", "de"] {
                 assert_eq!(w.photon_json(&hits, lang), w.photon_json_tree(&hits, lang), "{q} {lang}");
@@ -320,7 +320,7 @@ fn writes_the_same_json_as_the_tree_did() {
 fn multilang_locality_filter_and_reverse_street_lines() {
     let w = world("v3");
     // translated names: fr and it
-    let p = Query { q: "Wien".into(), lon: WIEN.map(|a| a.0), lat: WIEN.map(|a| a.1), limit: 3, bbox: None, typos: true, zoom: None, filter: None };
+    let p = Query { q: "Wien".into(), lon: WIEN.map(|a| a.0), lat: WIEN.map(|a| a.1), limit: 3, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
     let hits = w.search(&p);
     let fr: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
     assert_eq!(fr["features"][0]["properties"]["name"], "Vienne");
@@ -331,7 +331,7 @@ fn multilang_locality_filter_and_reverse_street_lines() {
     assert_eq!(first(&w, "Mariahilfer Straße, Laimgrube", None), "Mariahilfer Straße Wien");
     // >32 numbers in query does not panic
     let many_nums = (1..=40).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
-    let q = Query { q: format!("Mariahilfer Straße {many_nums}"), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+    let q = Query { q: format!("Mariahilfer Straße {many_nums}"), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
     let _ = w.search(&q);
     // highway:!footway filter semantics
     let f = tachyon::world::Filter::parse(&["highway:!footway"], &[]);
@@ -462,7 +462,7 @@ fn translated_place_ranking_and_localized_admin_fields() {
     let w = World::open(&dir).unwrap();
     // Issue #10 part 1: major European cities beat smaller US namesakes when queried by English/German name
     let top_en = |q: &str| {
-        let p = Query { q: q.into(), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+        let p = Query { q: q.into(), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
         let hits = w.search(&p);
         assert_eq!(w.photon_json(&hits, "en"), w.photon_json_tree(&hits, "en"));
         assert_eq!(w.photon_json(&hits, "de"), w.photon_json_tree(&hits, "de"));
@@ -480,7 +480,7 @@ fn translated_place_ranking_and_localized_admin_fields() {
     let ermou = top_en("Ermou Athens");
     assert_eq!(ermou["city"], "Athens");
     assert_eq!(ermou["state"], "Attica");
-    let p = Query { q: "Athen".into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None, filter: None };
+    let p = Query { q: "Athen".into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
     let hits = w.search(&p);
     let de: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
     assert_eq!(de["features"][0]["properties"]["name"], "Athen");
@@ -512,7 +512,7 @@ fn translated_place_ranking_and_localized_admin_fields() {
     let de_path = dir.join("de-consensus.idx");
     de_b.finish(&de_path, "test").unwrap();
     let w_de = World::open(&de_path).unwrap();
-    let hits = w_de.search(&Query { q: "Testweg 1 Ismaning".into(), lon: None, lat: None, limit: 1, bbox: None, typos: true, zoom: None, filter: None });
+    let hits = w_de.search(&Query { q: "Testweg 1 Ismaning".into(), lon: None, lat: None, limit: 1, bbox: None, typos: true, zoom: None, filter: None, interpolate: false });
     let j_de: serde_json::Value = serde_json::from_str(&w_de.photon_json(&hits, "de")).unwrap();
     let j_en: serde_json::Value = serde_json::from_str(&w_de.photon_json(&hits, "en")).unwrap();
     assert_eq!(j_de["features"][0]["properties"]["city"], "Ismaning");
@@ -596,7 +596,7 @@ fn house_preserves_postcode_when_street_spans_postcodes() {
     b.finish(&dir.join("ch.idx"), "test").unwrap();
     let w = World::open(&dir).unwrap();
     let top_pc = |q: &str| -> (String, String) {
-        let p = Query { q: q.into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None, filter: None };
+        let p = Query { q: q.into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None, filter: None, interpolate: false };
         let hits = w.search(&p);
         let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
         let props = &j["features"][0]["properties"];
@@ -658,6 +658,7 @@ fn multi_shard_typo_lookup_without_map_position() {
         typos: true,
         zoom: None,
         filter: None,
+    interpolate: false,
     });
     assert_eq!(hits_exact.len(), 1);
     assert_eq!(asked_exact.len(), 1);
@@ -674,6 +675,7 @@ fn multi_shard_typo_lookup_without_map_position() {
             typos: true,
             zoom: None,
             filter: None,
+        interpolate: false,
         });
         assert!(!hits.is_empty(), "expected typo hit for bbox={bbox:?}");
         let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
@@ -4451,5 +4453,420 @@ fn multilingual_street_abbreviations_legacy_shards_and_custom_synonyms() {
     check("İstanbul, İstiklal Cad. 99", "İstiklal Caddesi", Some("99"));
     check("Tbilisi, Rustaveli quch. 22", "Rustaveli Qucha", Some("22"));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn international_postcodes_routing_and_scoring() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-intl-pc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let build_one = |cc: &str, city: &str, street: &str, pc: &str, hn: &str, lon: f64, lat: f64| {
+        let mut b = Builder::new(cc, tachyon::text::country_langs(cc));
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 1,
+            kind: Kind::Place,
+            names: vec![city.into()],
+            lon,
+            lat,
+            importance: 0.7,
+            key: "place".into(),
+            value: "city".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'W',
+            osm_id: 2,
+            kind: Kind::Street,
+            names: vec![street.into()],
+            city: city.into(),
+            postcode: pc.into(),
+            lon,
+            lat,
+            importance: 0.3,
+            key: "highway".into(),
+            value: "residential".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 3,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: hn.into(),
+            city: city.into(),
+            postcode: pc.into(),
+            lon: lon + 0.0005,
+            lat: lat + 0.0005,
+            key: "place".into(),
+            value: "house".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    };
+
+    build_one("ca", "Ottawa", "Sussex Drive", "K1A 0A2", "24", -75.694, 45.444);
+    build_one("ie", "Dublin", "Grafton Street", "D02 X285", "15", -6.259, 53.342);
+    build_one("br", "São Paulo", "Avenida Paulista", "01310-100", "1000", -46.656, -23.561);
+    build_one("pt", "Lisboa", "Rua Augusta", "1100-053", "10", -9.137, 38.711);
+    build_one("pl", "Kraków", "ulica Floriańska", "31-019", "1", 19.941, 50.064);
+    build_one("cz", "Praha", "Václavské náměstí", "110 00", "12", 14.427, 50.081);
+    build_one("se", "Stockholm", "Sveavägen", "111 22", "50", 18.062, 59.339);
+
+    let w = World::open(&dir).unwrap();
+    let check = |q: &str, want_cc: &str, want_street: &str, want_hnr: &str| {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let json = w.photon_json(&hits, "");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!(p["countrycode"].as_str(), Some(want_cc), "query {q:?} -> {json}");
+        assert_eq!(p["street"].as_str(), Some(want_street), "query {q:?} -> {json}");
+        assert_eq!(p["housenumber"].as_str(), Some(want_hnr), "query {q:?} -> {json}");
+    };
+
+    // Positionless routing + full address with international postcodes (including without city name!)
+    check("24 Sussex Dr, K1A 0A2", "CA", "Sussex Drive", "24");
+    check("15 Grafton Street, D02 X285", "IE", "Grafton Street", "15");
+    check("Av. Paulista 1000, 01310-100", "BR", "Avenida Paulista", "1000");
+    check("Rua Augusta 10, 1100-053", "PT", "Rua Augusta", "10");
+    check("ul. Floriańska 1, 31-019 Kraków", "PL", "ulica Floriańska", "1");
+    check("Václavské náměstí 12, 110 00 Praha", "CZ", "Václavské náměstí", "12");
+    check("Sveavägen 50, 111 22 Stockholm", "SE", "Sveavägen", "50");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn house_number_interpolation_end_to_end() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-house-interp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", tachyon::text::country_langs("at"));
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Wien".into()],
+        lon: 16.37,
+        lat: 48.20,
+        importance: 0.8,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["Musterstraße".into()],
+        city: "Wien".into(),
+        postcode: "1010".into(),
+        lon: 16.3700,
+        lat: 48.2000,
+        importance: 0.3,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    // Odd side: 45 at (16.3700, 48.2000) and 49 at (16.3740, 48.2000)
+    // Even side: 46 at (16.3710, 48.2010) and 48 at (16.3730, 48.2010)
+    for (oid, hn, lon, lat) in [
+        (10, "45", 16.3700, 48.2000),
+        (11, "46", 16.3710, 48.2010),
+        (12, "48", 16.3730, 48.2010),
+        (13, "49", 16.3740, 48.2000),
+    ] {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: oid,
+            kind: Kind::House,
+            street: "Musterstraße".into(),
+            housenumber: hn.into(),
+            city: "Wien".into(),
+            postcode: "1010".into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "at".into(),
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+
+    // 1. Default (interpolate=false): missing 47 falls back to the street with no interpolated flag
+    let hits_off = w.search(&Query { q: "Musterstraße 47 Wien".into(), limit: 3, typos: true, ..Default::default() });
+    let json_off = w.photon_json(&hits_off, "");
+    let v_off: serde_json::Value = serde_json::from_str(&json_off).unwrap();
+    assert_eq!(v_off["features"][0]["properties"]["type"].as_str(), Some("street"));
+    assert!(v_off["features"][0]["properties"].get("interpolated").is_none());
+
+    // 2. Opt-in (interpolate=true): missing odd 47 interpolates strictly between odd 45 and 49 -> (16.3720, 48.2000)!
+    let hits_on = w.search(&Query {
+        q: "Musterstraße 47 Wien".into(),
+        limit: 3,
+        typos: true,
+        interpolate: true,
+        ..Default::default()
+    });
+    let json_on = w.photon_json(&hits_on, "");
+    let json_tree = w.photon_json_tree(&hits_on, "");
+    assert_eq!(json_on, json_tree, "photon_json and photon_json_tree must stay byte-identical");
+    let v_on: serde_json::Value = serde_json::from_str(&json_on).unwrap();
+    let p = &v_on["features"][0]["properties"];
+    let coords = v_on["features"][0]["geometry"]["coordinates"].as_array().unwrap();
+    assert_eq!(p["type"].as_str(), Some("house"));
+    assert_eq!(p["street"].as_str(), Some("Musterstraße"));
+    assert_eq!(p["housenumber"].as_str(), Some("47"));
+    assert_eq!(p["interpolated"].as_bool(), Some(true));
+    assert!((coords[0].as_f64().unwrap() - 16.3720).abs() < 1e-5, "coords={coords:?}");
+    assert!((coords[1].as_f64().unwrap() - 48.2000).abs() < 1e-5, "coords={coords:?}");
+
+    // 3. Exact house 45 still wins with NO interpolated flag even when interpolate=true
+    let hits_exact = w.search(&Query {
+        q: "Musterstraße 45 Wien".into(),
+        limit: 3,
+        typos: true,
+        interpolate: true,
+        ..Default::default()
+    });
+    let v_exact: serde_json::Value = serde_json::from_str(&w.photon_json(&hits_exact, "")).unwrap();
+    assert_eq!(v_exact["features"][0]["properties"]["housenumber"].as_str(), Some("45"));
+    assert!(v_exact["features"][0]["properties"].get("interpolated").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multilingual_poi_categories_end_to_end() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-multi-poi-cat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let add_poi = |cc: &str, city: &str, name: &str, key: &str, val: &str, lon: f64, lat: f64| {
+        let mut b = Builder::new(cc, tachyon::text::country_langs(cc));
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 1,
+            kind: Kind::Place,
+            names: vec![city.into()],
+            lon,
+            lat,
+            importance: 0.7,
+            key: "place".into(),
+            value: "city".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 2,
+            kind: Kind::Poi,
+            names: vec![name.into()],
+            city: city.into(),
+            lon: lon + 0.001,
+            lat: lat + 0.001,
+            importance: 0.4,
+            key: key.into(),
+            value: val.into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    };
+    add_poi("fr", "Paris", "Du Pain et des Idées", "shop", "bakery", 2.35, 48.86);
+    add_poi("pl", "Kraków", "Pod Złotym Tygrysem", "amenity", "pharmacy", 19.94, 50.06);
+    add_poi("tr", "İstanbul", "Boğaziçi Şifa", "amenity", "pharmacy", 28.98, 41.01);
+
+    let w = World::open(&dir).unwrap();
+    for (q, lon, lat, want) in [
+        ("boulangerie", 2.35, 48.86, "Du Pain et des Idées"),
+        ("apteka", 19.94, 50.06, "Pod Złotym Tygrysem"),
+        ("eczane", 28.98, 41.01, "Boğaziçi Şifa"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), lon: Some(lon), lat: Some(lat), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some(want), "query {q:?} -> {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_cli_and_http_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    use tachyon::build::{Kind, Place};
+
+    let dir = std::env::temp_dir().join(format!("tachyon-batch-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", tachyon::text::country_langs("at"));
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Wien".into()],
+        lon: 16.37,
+        lat: 48.20,
+        importance: 0.8,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["Ringstraße".into()],
+        city: "Wien".into(),
+        postcode: "1010".into(),
+        lon: 16.372,
+        lat: 48.202,
+        importance: 0.3,
+        key: "highway".into(),
+        value: "primary".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    for (oid, hn, lon) in [(10, "10", 16.371), (11, "14", 16.375)] {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: oid,
+            kind: Kind::House,
+            street: "Ringstraße".into(),
+            housenumber: hn.into(),
+            city: "Wien".into(),
+            postcode: "1010".into(),
+            lon,
+            lat: 48.202,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "at".into(),
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    // 1. CLI batch engine (forward with interpolation + reverse)
+    let w = World::open(&dir).unwrap();
+    let csv_in = "id,q\n1,\"Ringstraße 10, Wien\"\n2,\"Ringstraße 12, Wien\"\n3,nonexistentzzzzz\n";
+    let mut csv_out = Vec::new();
+    let st = tachyon::batch::run_io(
+        &w,
+        csv_in.as_bytes(),
+        &mut csv_out,
+        &tachyon::batch::BatchOpts { threads: 2, interpolate: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(st.rows, 3);
+    assert_eq!(st.matched, 2);
+    assert_eq!(st.interpolated, 1);
+    let out_str = String::from_utf8(csv_out).unwrap();
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(lines.len(), 4, "csv:\n{out_str}");
+    assert!(lines[0].ends_with(",tachyon_score,tachyon_interpolated"));
+    assert!(lines[1].contains(",10,Ringstraße,1010,Wien,AT,house,"));
+    assert!(lines[2].contains(",12,Ringstraße,1010,Wien,AT,house,") && lines[2].ends_with(",true"));
+    assert!(lines[3].starts_with("3,nonexistentzzzzz,"));
+
+    let rev_in = "id\tlon\tlat\n1\t16.371\t48.202\n";
+    let mut rev_out = Vec::new();
+    let st_rev = tachyon::batch::run_io(
+        &w,
+        rev_in.as_bytes(),
+        &mut rev_out,
+        &tachyon::batch::BatchOpts { reverse: true, threads: 1, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(st_rev.matched, 1);
+    assert!(String::from_utf8(rev_out).unwrap().contains("Ringstraße"));
+
+    // 2. HTTP POST /batch + DoS/method security guards
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let bin = env!("CARGO_BIN_EXE_tachyon");
+    let mut child = std::process::Command::new(bin)
+        .args(["serve", "--data", dir.to_str().unwrap(), "--listen", &format!("127.0.0.1:{port}"), "--workers", "2", "--no-warm"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let send_raw = |payload: &[u8]| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(payload).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    for _ in 0..100 {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+            if s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_ok() {
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                if buf.starts_with("HTTP/1.1 200") {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Valid POST /batch with forward exact, forward interpolated, and reverse
+    let body = r#"[{"q":"Ringstraße 10 Wien"},{"q":"Ringstraße 12 Wien","interpolate":true},{"reverse":true,"lon":16.371,"lat":48.202}]"#;
+    let req = format!(
+        "POST /batch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let resp = send_raw(req.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+    let json_body = resp.split_once("\r\n\r\n").unwrap().1;
+    let arr: serde_json::Value = serde_json::from_str(json_body).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 3);
+    assert_eq!(arr[0]["features"][0]["properties"]["housenumber"].as_str(), Some("10"));
+    assert_eq!(arr[1]["features"][0]["properties"]["housenumber"].as_str(), Some("12"));
+    assert_eq!(arr[1]["features"][0]["properties"]["interpolated"].as_bool(), Some(true));
+    assert_eq!(arr[2]["features"][0]["properties"]["street"].as_str(), Some("Ringstraße"));
+
+    // Security checks: POST /api -> 405, missing Content-Length -> 411, >64KB -> 413, >100 items -> 400
+    let r405 = send_raw(b"POST /api?q=Wien HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    assert!(r405.starts_with("HTTP/1.1 405"), "r405={r405}");
+    let r411 = send_raw(b"POST /batch HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(r411.starts_with("HTTP/1.1 411"), "r411={r411}");
+    let r413 = send_raw(b"POST /batch HTTP/1.1\r\nHost: localhost\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n");
+    assert!(r413.starts_with("HTTP/1.1 413"), "r413={r413}");
+    let many = format!("[{}]", vec![r#"{"q":"Wien"}"#; 101].join(","));
+    let req400 = format!(
+        "POST /batch HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        many.len(),
+        many
+    );
+    let r400 = send_raw(req400.as_bytes());
+    assert!(r400.starts_with("HTTP/1.1 400"), "r400={r400}");
+
+    // GET /api?interpolate=1 also works over HTTP
+    let r_interp = send_raw(b"GET /api?q=Ringstra%C3%9Fe%2012%20Wien&interpolate=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(r_interp.starts_with("HTTP/1.1 200 OK") && r_interp.contains("\"interpolated\":true"), "r_interp={r_interp}");
+
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }

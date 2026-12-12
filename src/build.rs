@@ -74,11 +74,11 @@ pub struct Place {
     /// simplified street polylines in 1e-5 degree units (for reverse geocoding)
     pub lines: Vec<Vec<(i32, i32)>>,
     /// (languages, street key, first-name key), computed on a reading thread
-    pub keys: Option<Box<(u32, String, String)>>,
+    pub keys: Option<Box<(u64, String, String)>>,
 }
 
 impl Place {
-    pub fn precompute_keys(&mut self, langs: u32) {
+    pub fn precompute_keys(&mut self, langs: u64) {
         let house = !self.housenumber.is_empty() && !self.street.is_empty();
         let street = self.kind == Kind::Street && self.names.first().is_some_and(|n| !n.is_empty());
         if !house && !street {
@@ -492,7 +492,7 @@ pub fn simplify_polyline(pts: &[(i32, i32)], tol: i32, max_pts: usize) -> Vec<(i
 
 pub struct Builder {
     pub cc: String,
-    pub langs: u32,
+    pub langs: u64,
     /// 4: hot rows and cold records; 3: one varint record an entry
     pub format: u8,
     /// Optional section/content knobs (default: `BuildOptions::full()`).
@@ -704,7 +704,7 @@ fn leading(h: &str) -> u32 {
 pub fn norm_num(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
-pub fn street_key_text(name: &str, langs: u32) -> String {
+pub fn street_key_text(name: &str, langs: u64) -> String {
     text::words(name, langs).join(" ")
 }
 
@@ -712,7 +712,7 @@ pub fn street_key_text(name: &str, langs: u32) -> String {
 /// a reading thread numbers a batch with one of its own (`number_batch`), and the builder takes that batch's numbers
 /// over in the same order (`add_local`), so the shard is the same as when every place is numbered here.
 struct Numbers {
-    langs: u32,
+    langs: u64,
     strs: Interner,
     keys: Interner,
     classes: Vec<(u32, u32)>,
@@ -726,7 +726,7 @@ struct Numbers {
 }
 
 impl Numbers {
-    fn new(langs: u32) -> Numbers {
+    fn new(langs: u64) -> Numbers {
         Numbers {
             langs,
             strs: Interner::new(),
@@ -955,7 +955,7 @@ impl LocalBatch {
 }
 
 /// The part of `add_batch` that needs no other place: numbers `places` for a shard of languages `langs`.
-pub fn number_batch(langs: u32, places: Vec<Place>) -> LocalBatch {
+pub fn number_batch(langs: u64, places: Vec<Place>) -> LocalBatch {
     let opts = default_options();
     let mut n = Numbers::new(langs);
     let mut items = Vec::with_capacity(places.len());
@@ -1032,7 +1032,7 @@ impl Remap {
 }
 
 impl Builder {
-    pub fn new(cc: &str, langs: u32) -> Builder {
+    pub fn new(cc: &str, langs: u64) -> Builder {
         Builder {
             cc: cc.to_string(),
             langs,
@@ -2603,7 +2603,7 @@ fn adm_words(
     adm_langs: &BTreeMap<(u32, u8, u8), u32>,
     strs: &Interner,
     countries: &BTreeMap<String, BTreeMap<String, String>>,
-    langs: u32,
+    langs: u64,
 ) -> ListWords {
     let mut texts = Vec::new();
     let mut near = Vec::new();
@@ -2649,7 +2649,7 @@ fn adm_words(
 }
 
 /// The words of a class.
-fn class_words_of(key: &str, value: &str, langs: u32) -> ListWords {
+fn class_words_of(key: &str, value: &str, langs: u64) -> ListWords {
     let mut texts = Vec::new();
     let mut list = Vec::new();
     for c in category::words(key, value, langs) {
@@ -2679,7 +2679,7 @@ struct EntryWords {
 }
 
 /// An entry's words. Pure, so it runs on any thread.
-fn entry_words(d: &Draft, strs: &Interner, langs: u32, synonyms: &[(String, String)]) -> EntryWords {
+fn entry_words(d: &Draft, strs: &Interner, langs: u64, synonyms: &[(String, String)]) -> EntryWords {
     let mut texts: Vec<String> = Vec::new();
     let id = local_id;
     let push = |t: u32, list: &mut Vec<u32>, cap: usize| {
