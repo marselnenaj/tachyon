@@ -11,6 +11,11 @@ services:
   init-shards:
     image: curlimages/curl:8.13.0
     user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       TACHYON_SHARDS: "${TACHYON_SHARDS:-at}"
     volumes:
@@ -39,6 +44,8 @@ services:
               }
             }
           }' | while IFS=' ' read -r digest title; do
+            case "$$digest" in *[!0-9a-f]*) exit 1 ;; esac
+            [ "$${#digest}" -eq 64 ] || exit 1
             case "$$title" in */*|*..*) exit 1 ;; esac
             dest="/data/$$title"
             if [ -f "$$dest" ] && [ "$$(sha256sum "$$dest" | awk '{print $$1}')" = "$$digest" ]; then
@@ -54,6 +61,11 @@ services:
 
   tachyon:
     image: ghcr.io/marselnenaj/tachyon:latest
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       init-shards:
         condition: service_completed_successfully
