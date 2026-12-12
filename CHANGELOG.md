@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.28 (2026-12-12)
+
+Security and supply-chain hardening release covering the HTTP server parser, Docker Compose runtime, and CI/CD workflows. Zero hot-path performance or accuracy changes against `v0.1.27`, 100% compatible with existing `v3` shards (no shard rebuild required).
+
+### Security & Hardening
+- **Strict HTTP request-line validation (`src/serve.rs`):** Enforces an exact 3-token request line (`METHOD TARGET HTTP/1.0|HTTP/1.1`), requires origin-form targets starting with `/` without ASCII control characters (returning `400 Bad Request` on malformed lines), and emits `Allow: GET, HEAD` (or `GET, HEAD, OPTIONS` when CORS is configured) on `405 Method Not Allowed`.
+- **Hardened Docker Compose runtime (`compose.yml`):** Added `read_only: true`, `cap_drop: [ALL]`, and `security_opt: [no-new-privileges:true]` to both `init-shards` and `tachyon`, plus strict 64-character lowercase hex `sha256` digest validation before fetching shard blobs.
+- **Supply-chain CI/CD pinning (`.github/workflows/{ci,codeql,release}.yml`):** Pinned all third-party GitHub Actions to full commit SHAs with version comments and added `cargo clippy --all-targets --all-features -- -D warnings` as a blocking CI check.
+- **Socket-level security tests (`tests/roundtrip.rs`):** Added end-to-end TCP socket test `http_server_hardening_rejects_smuggling_oversized_and_malformed_requests` verifying `Transfer-Encoding` smuggling rejection (`501`), non-zero `Content-Length` forced connection close, malformed request lines (`400`), `405 Allow`, oversized URI (`414`) and header (`431`) caps, malformed percent-encoding/NUL safety, and `&debug=1` answer-cache isolation (`103/103` tests passing).
+
 ## 0.1.27 (2026-12-11)
 
 Added build-time sidecar name injection (`--extra-names`, `#42`), documented and polished multi-language name indexing (`--name-langs`, `#41`), and added an opt-in zero-overhead query debug mode (`&debug=1` on `/api` and `/structured`, plus `tachyon query --debug`, `#43`). Zero hot-path CPU or accuracy regressions against `v0.1.26`, 100% compatible with existing `v3` shards (no shard rebuild required unless using `--name-langs` or `--extra-names`). Thanks to @Alligattor and @KozinV for the clear real-world feedback.
