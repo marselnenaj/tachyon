@@ -290,9 +290,16 @@ fn build(args: &[String]) {
     let out = PathBuf::from(arg(args, "--out").expect("--out <dir>"));
     // (--format 3: shards a server before format 4 can read)
     match arg(args, "--format").as_deref() {
+        None if flag(args, "--format") => {
+            eprintln!("--format needs a value (3 or 4)");
+            std::process::exit(2)
+        }
         None | Some("4") => {}
         Some("3") => tachyon::build::FORMAT.store(3, std::sync::atomic::Ordering::Relaxed),
-        Some(v) => panic!("--format {v}: 3 or 4"),
+        Some(v) => {
+            eprintln!("--format {v}: expected 3 or 4");
+            std::process::exit(2)
+        }
     }
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());

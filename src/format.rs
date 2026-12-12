@@ -677,8 +677,10 @@ pub struct Ent<'a> {
     /// west, north, east, south
     pub ext: Option<[i32; 4]>,
     pub imp: u8,
-    /// low four bits: what it is as an address (`atype`), high four: how large a place (`psize`)
+    /// low four bits: what it is as an address (`atype`), bits 4..6: how large a place (`psize`)
     pub rank: u8,
+    /// whether the entry carries a postcode (in v4: bit 7 of the stored rank byte)
+    pub has_pc: bool,
     pub osm_type: u8,
     pub osm_id: u64,
     /// how many of the name words are the display name's
@@ -695,6 +697,8 @@ pub struct Ent<'a> {
     cold: bool,
     /// where its cold record begins in its block (v4)
     cold_rel: u16,
+    /// byte offset of a street's extent inside `EntHot` (v4, 0 if none)
+    ext_off: usize,
     id: u32,
     /// where its house numbers begin; with `nnum` only right once the cold record is read (`Shard::ent_cold`),
     /// before that `nnum` says only whether there are any
@@ -716,6 +720,7 @@ fn get_ext(b: &[u8], p: &mut usize, x: i32, y: i32) -> [i32; 4] {
     [w, n, ea, s]
 }
 /// `w` bytes at `at` as a number (little-endian, 1 to 4 bytes; four bytes must be readable).
+#[cfg(test)]
 #[inline(always)]
 fn rd(b: &[u8], at: usize, w: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) & (u32::MAX >> (32 - 8 * w as u32))
@@ -742,17 +747,59 @@ pub const F_OSM: u8 = 16;
 pub const F_EN: u8 = 32;
 pub const F_ADDR: u8 = 64;
 pub const F_JOINED: u8 = 128;
+/// High bit of the stored `rank` byte in v4: whether the cold record carries a postcode.
+pub const R_POSTCODE: u8 = 0x80;
+
+#[inline(always)]
+fn copy_tokens(toks: &[u8], ww: usize, out: &mut [u32]) {
+    let n = out.len();
+    if n == 0 {
+        return;
+    }
+    match ww {
+        1 => {
+            for (slot, &v) in out.iter_mut().zip(&toks[..n]) {
+                *slot = v as u32;
+            }
+        }
+        2 => {
+            let (chunks, _) = toks[..n * 2].as_chunks::<2>();
+            for (slot, &[a, b]) in out.iter_mut().zip(chunks) {
+                *slot = u16::from_le_bytes([a, b]) as u32;
+            }
+        }
+        3 => {
+            let (chunks, _) = toks[..n * 3].as_chunks::<3>();
+            for (slot, &[a, b, c]) in out.iter_mut().zip(chunks) {
+                *slot = u32::from_le_bytes([a, b, c, 0]);
+            }
+        }
+        _ => {
+            let (chunks, _) = toks[..n * 4].as_chunks::<4>();
+            for (slot, &c) in out.iter_mut().zip(chunks) {
+                *slot = u32::from_le_bytes(c);
+            }
+        }
+    }
+}
 
 impl Ent<'_> {
+    /// Whether the entry carries its own street or house number (`F_ADDR`).
+    #[inline(always)]
+    pub fn has_addr(&self) -> bool {
+        self.flags & F_ADDR != 0
+    }
+    /// Whether the cold fields (`name`, `postcode`, `osm_id`, etc.) are already decoded.
+    #[inline(always)]
+    pub fn is_cold_loaded(&self) -> bool {
+        self.cold
+    }
     /// Its word numbers: names first, then extras, then the words of its street. Returns how many.
     #[inline]
     pub fn tokens(&self, out: &mut [u32; 96]) -> usize {
         let n = (self.nn as usize + self.nx as usize + self.nc as usize).min(96);
         if self.tw != 0 {
-            let w = self.tw as usize;
-            for (k, slot) in out.iter_mut().take(n).enumerate() {
-                *slot = rd(self.toks, k * w, w);
-            }
+            copy_tokens(self.toks, self.tw as usize, &mut out[..n]);
             return n;
         }
         let mut p = 0;
@@ -1155,6 +1202,29 @@ impl Shard {
     fn post_off(&self) -> &[u32] {
         cast(self.s(Sec::PostOff))
     }
+    /// Hoisted `(post_off, post_data)` slices for monomorphized posting walks in `search::gather`.
+    #[inline]
+    pub fn post_slices(&self) -> (&[u32], &[u8]) {
+        (cast(self.s(Sec::PostOff)), self.s(Sec::PostData))
+    }
+    /// Walks word `w`'s postings using pre-fetched slices without repeated section lookups.
+    #[inline(always)]
+    pub fn walk_postings_raw(off: &[u32], data: &[u8], w: u32, mut each: impl FnMut(u32) -> bool) -> bool {
+        let b = &data[off[w as usize] as usize..off[w as usize + 1] as usize];
+        if b.is_empty() {
+            return true;
+        }
+        let mut pos = 0;
+        let left = get(b, &mut pos) as u32;
+        let mut last = 0u32;
+        for _ in 0..left {
+            last += get(b, &mut pos) as u32;
+            if !each(last) {
+                return false;
+            }
+        }
+        true
+    }
     /// How many bytes the posting lists of the words [lo, hi) take: a quick measure of how common they are.
     pub fn post_bytes(&self, lo: u32, hi: u32) -> usize {
         let o = self.post_off();
@@ -1170,21 +1240,79 @@ impl Shard {
     }
     /// Entry `id` with every field.
     pub fn ent(&self, id: u32) -> Ent<'_> {
-        if self.v4 {
-            let mut e = self.ent_hot(id, None).0;
+        if let Some(h) = self.hot_view() {
+            let mut e = h.ent_hot(id, None).0;
+            if e.ext_off != 0 {
+                e.ext = h.street_ext(&e);
+            }
             self.ent_cold(&mut e);
             return e;
         }
         let mut cur = (usize::MAX, 0, 0);
         self.ent_raw(id, None, &mut cur).0
     }
+    /// Hoisted view over v4 hot rows so tight scoring/reverse loops avoid repeated section lookups and casts.
+    #[inline]
+    pub fn hot_view(&self) -> Option<HotView<'_>> {
+        if !self.v4 {
+            return None;
+        }
+        let [wc, wa, wx, wy, ww, o_adm, o_x, o_y, row] = self.hot;
+        let mask = |w: usize| u32::MAX >> (32 - 8 * w as u32);
+        Some(HotView {
+            offs: cast(self.s(Sec::EntHotOff)),
+            data: self.s(Sec::EntHot),
+            n_ents: self.n_ents as usize,
+            origin: self.meta.origin,
+            o_adm,
+            o_x,
+            o_y,
+            o_tail: o_y + wy,
+            row,
+            ww,
+            m_class: mask(wc),
+            m_adm: mask(wa),
+            m_x: mask(wx),
+            m_y: mask(wy),
+        })
+    }
+    /// Decodes a street's extent lazily (already present in v3; read from `EntHot` on demand in v4).
+    #[inline]
+    pub fn street_ext(&self, e: &Ent<'_>) -> Option<[i32; 4]> {
+        if let Some(ext) = e.ext {
+            return Some(ext);
+        }
+        if self.v4 && e.ext_off != 0 {
+            let mut p = e.ext_off;
+            return Some(get_ext(self.s(Sec::EntHot), &mut p, e.x, e.y));
+        }
+        None
+    }
+    /// The entry's display-name string id, reading only its hot row's cold offset and the first varint of its
+    /// cold record in v4 (avoiding full entry/token/cold decoding during hit deduplication).
+    #[inline]
+    pub fn ent_name(&self, id: u32) -> u32 {
+        if !self.v4 {
+            return self.ent(id).name;
+        }
+        let hot_offs: &[u64] = cast(self.s(Sec::EntHotOff));
+        let hot_data = self.s(Sec::EntHot);
+        let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
+        let at = hot_offs[blk] as usize + idx * self.hot[8] + self.hot[7] + self.hot[3] + 2;
+        let cold_rel = u16::from_le_bytes([hot_data[at], hot_data[at + 1]]) as usize;
+        let cold_offs: &[u64] = cast(self.s(Sec::EntColdOff));
+        let cold_data = self.s(Sec::EntCold);
+        let mut p = cold_offs[blk] as usize + cold_rel;
+        get(cold_data, &mut p) as u32
+    }
     /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell). In a v4 shard
-    /// only the hot fields (kind, class, place, point, importance, rank, word counts, a street's extent, and
-    /// whether it has house numbers): `ent_cold` reads the others (`nums` does so itself).
+    /// only the hot fields (kind, class, place, point, importance, rank, word counts, and whether it has house
+    /// numbers or a postcode): `street_ext` decodes a street's extent on demand and `ent_cold` reads the others
+    /// (`nums` does so itself).
     #[inline]
     pub fn ent_cursor(&self, id: u32, cursor: &mut (usize, usize, usize)) -> Ent<'_> {
-        if self.v4 {
-            return self.ent_hot(id, None).0;
+        if let Some(h) = self.hot_view() {
+            return h.ent_hot(id, None).0;
         }
         self.ent_raw(id, None, cursor).0
     }
@@ -1192,71 +1320,10 @@ impl Shard {
     /// when called on ascending `id`s so consecutive entries of one `ENT_BLOCK` are walked once. In a v4 shard
     /// only the hot fields, as `ent_cursor`.
     pub fn ent_tokens(&self, id: u32, toks: &mut [u32; 96], cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
-        if self.v4 {
-            return self.ent_hot(id, Some(toks));
+        if let Some(h) = self.hot_view() {
+            return h.ent_hot(id, Some(toks));
         }
         self.ent_raw(id, Some(toks), cursor)
-    }
-    /// A v4 entry's hot row and its words: found by position, every field one load.
-    #[inline]
-    fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'_>, usize) {
-        let [wc, wa, wx, wy, ww, o_adm, o_x, o_y, row] = self.hot;
-        let offs: &[u64] = cast(self.s(Sec::EntHotOff));
-        let data = self.s(Sec::EntHot);
-        let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
-        let base = offs[blk] as usize;
-        let rows = (self.n_ents as usize - blk * HOT_BLOCK).min(HOT_BLOCK);
-        let r = &data[base + idx * row..base + idx * row + row + 4];
-        let flags = r[0];
-        let o_tail = o_y + wy;
-        let mut e = Ent {
-            kind: flags & 3,
-            joined: flags & F_JOINED != 0,
-            imp: r[1],
-            rank: r[2],
-            nw: r[3],
-            nn: r[4],
-            nx: r[5],
-            nc: r[6],
-            class: rd(r, Hot::FIXED, wc),
-            adm: rd(r, o_adm, wa).wrapping_sub(1),
-            x: rd(r, o_x, wx) as i32 + self.meta.origin[0],
-            y: rd(r, o_y, wy) as i32 + self.meta.origin[1],
-            name_en: NONE,
-            postcode: NONE,
-            street: NONE,
-            hnr: NONE,
-            nnum: u32::from(flags & F_NUM != 0),
-            tw: ww as u8,
-            flags,
-            cold_rel: rd(r, o_tail + 2, 2) as u16,
-            id,
-            ..Default::default()
-        };
-        let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
-        let start = base + rows * row + rd(r, o_tail, 2) as usize;
-        // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
-        // the section, and such an entry has no words)
-        e.toks = match data.get(start..start + total * ww + 4) {
-            Some(t) => t,
-            None => {
-                (e.nw, e.nn, e.nx, e.nc, total) = (0, 0, 0, 0, 0);
-                &r[..4]
-            }
-        };
-        // (a street's extent is behind its words: scoring measures the distance to the map's centre from it)
-        if flags & F_EXT != 0 && e.kind == 1 {
-            let mut p = start + total * ww;
-            e.ext = Some(get_ext(data, &mut p, e.x, e.y));
-        }
-        let mut ntok = 0;
-        if let Some(out) = out_toks {
-            ntok = total.min(96);
-            for (k, slot) in out.iter_mut().take(ntok).enumerate() {
-                *slot = rd(e.toks, k * ww, ww);
-            }
-        }
-        (e, ntok)
     }
     /// Fills the fields of the cold record (names, postcode, OSM id, the extent of what is not a street, address,
     /// house numbers) into an entry that has only its hot row. Nothing to do in a v3 shard, or a second time.
@@ -1271,7 +1338,9 @@ impl Shard {
         let mut p = offs[e.id as usize / HOT_BLOCK] as usize + e.cold_rel as usize;
         let flags = e.flags;
         e.name = get(b, &mut p) as u32;
-        e.postcode = (get(b, &mut p) as u32).wrapping_sub(1);
+        if e.has_pc {
+            e.postcode = get(b, &mut p) as u32;
+        }
         if flags & F_OSM != 0 {
             let v = get(b, &mut p);
             e.osm_id = v >> 2;
@@ -1305,26 +1374,8 @@ impl Shard {
     /// `EntData` for `near_id` into L1 so random accesses across large shards overlap DRAM latency.
     #[inline(always)]
     pub fn prefetch_ent(&self, near_id: u32, far_id: u32) {
-        #[cfg(target_arch = "x86_64")]
-        if self.v4 {
-            // (the row, and where the block's words begin)
-            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-            let offs: &[u64] = cast(self.s(Sec::EntHotOff));
-            let data = self.s(Sec::EntHot);
-            let row = self.hot[8];
-            let fblk = far_id as usize / HOT_BLOCK;
-            if fblk < offs.len() {
-                unsafe { _mm_prefetch(offs.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
-            }
-            let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
-            if nblk < offs.len() {
-                let base = offs[nblk] as usize;
-                let (at, words) = (base + idx * row, base + HOT_BLOCK * row);
-                if words + 64 < data.len() {
-                    unsafe { _mm_prefetch(data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
-                    unsafe { _mm_prefetch(data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
-                }
-            }
+        if let Some(h) = self.hot_view() {
+            h.prefetch(near_id, far_id);
             return;
         }
         #[cfg(target_arch = "x86_64")]
@@ -1380,6 +1431,7 @@ impl Shard {
         e.name = get(b, &mut p) as u32;
         e.adm = (get(b, &mut p) as u32).wrapping_sub(1);
         e.postcode = (get(b, &mut p) as u32).wrapping_sub(1);
+        e.has_pc = e.postcode != NONE;
         e.x = get(b, &mut p) as i32 + self.meta.origin[0];
         e.y = get(b, &mut p) as i32 + self.meta.origin[1];
         e.imp = b[p];
@@ -1719,6 +1771,132 @@ impl Shard {
         }
         let bit = (y * 360 + x) as usize;
         c[bit / 8] & (1 << (bit % 8)) != 0
+    }
+}
+
+/// Hoisted view over a v4 shard's hot rows, avoiding per-candidate section lookups and width shifts.
+#[derive(Clone, Copy)]
+pub struct HotView<'a> {
+    offs: &'a [u64],
+    data: &'a [u8],
+    n_ents: usize,
+    origin: [i32; 2],
+    o_adm: usize,
+    o_x: usize,
+    o_y: usize,
+    o_tail: usize,
+    row: usize,
+    ww: usize,
+    m_class: u32,
+    m_adm: u32,
+    m_x: u32,
+    m_y: u32,
+}
+impl<'a> HotView<'a> {
+    #[inline(always)]
+    fn rd_mask(b: &[u8], at: usize, mask: u32) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) & mask
+    }
+    /// A v4 entry's hot row and its words: found by position, every field one masked load.
+    #[inline(always)]
+    pub fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'a>, usize) {
+        let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
+        let base = self.offs[blk] as usize;
+        let rows = (self.n_ents - blk * HOT_BLOCK).min(HOT_BLOCK);
+        let r = &self.data[base + idx * self.row..base + idx * self.row + self.row + 4];
+        let flags = r[0];
+        let rank_byte = r[2];
+        let word_rel = u16::from_le_bytes([r[self.o_tail], r[self.o_tail + 1]]) as usize;
+        let cold_rel = u16::from_le_bytes([r[self.o_tail + 2], r[self.o_tail + 3]]);
+        let mut e = Ent {
+            kind: flags & 3,
+            joined: flags & F_JOINED != 0,
+            imp: r[1],
+            rank: rank_byte & !R_POSTCODE,
+            has_pc: rank_byte & R_POSTCODE != 0,
+            nw: r[3],
+            nn: r[4],
+            nx: r[5],
+            nc: r[6],
+            class: Self::rd_mask(r, Hot::FIXED, self.m_class),
+            adm: Self::rd_mask(r, self.o_adm, self.m_adm).wrapping_sub(1),
+            x: Self::rd_mask(r, self.o_x, self.m_x) as i32 + self.origin[0],
+            y: Self::rd_mask(r, self.o_y, self.m_y) as i32 + self.origin[1],
+            name_en: NONE,
+            postcode: NONE,
+            street: NONE,
+            hnr: NONE,
+            nnum: u32::from(flags & F_NUM != 0),
+            tw: self.ww as u8,
+            flags,
+            cold_rel,
+            ext_off: 0,
+            id,
+            ..Default::default()
+        };
+        let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
+        let start = base + rows * self.row + word_rel;
+        // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
+        // the section, and such an entry has no words)
+        e.toks = match self.data.get(start..start + total * self.ww + 4) {
+            Some(t) => {
+                if flags & F_EXT != 0 && e.kind == 1 {
+                    e.ext_off = start + total * self.ww;
+                }
+                t
+            }
+            None => {
+                (e.nw, e.nn, e.nx, e.nc, total) = (0, 0, 0, 0, 0);
+                &r[..4]
+            }
+        };
+        let mut ntok = 0;
+        if let Some(out) = out_toks {
+            ntok = total.min(96);
+            copy_tokens(e.toks, self.ww, &mut out[..ntok]);
+        }
+        (e, ntok)
+    }
+    /// Lazily decodes a street's extent from `EntHot` only when distance scoring or formatting needs it.
+    #[inline(always)]
+    pub fn street_ext(&self, e: &Ent<'_>) -> Option<[i32; 4]> {
+        if let Some(ext) = e.ext {
+            return Some(ext);
+        }
+        if e.ext_off != 0 {
+            let mut p = e.ext_off;
+            return Some(get_ext(self.data, &mut p, e.x, e.y));
+        }
+        None
+    }
+    /// Two-stage software prefetch for ascending candidate scoring on v4 hot rows.
+    #[inline(always)]
+    pub fn prefetch(&self, near_id: u32, far_id: u32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let fblk = far_id as usize / HOT_BLOCK;
+            if fblk < self.offs.len() {
+                unsafe { _mm_prefetch(self.offs.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
+            }
+            let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
+            if nblk < self.offs.len() {
+                let base = self.offs[nblk] as usize;
+                let rows = (self.n_ents - nblk * HOT_BLOCK).min(HOT_BLOCK);
+                let at = base + idx * self.row;
+                let words = base + rows * self.row;
+                if at < self.data.len() {
+                    unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
+                }
+                if words < self.data.len() {
+                    unsafe { _mm_prefetch(self.data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (near_id, far_id);
+        }
     }
 }
 

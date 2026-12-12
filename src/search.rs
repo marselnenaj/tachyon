@@ -75,6 +75,8 @@ struct Marks {
     key: Vec<u32>,
     /// 16-bit epoch stamps (16 KB total, fits in L1 cache; misses never touch `key`)
     stamp: Vec<u16>,
+    /// active query-word bitmask per slot (16 KB; skips scanning inactive words in `row`)
+    mask: Vec<u16>,
     /// 2048-bit L1-resident bit-filter: rejects >95% of non-matching candidate tokens in ~1 ns
     bloom: [u64; 32],
     row: Vec<[f32; MAX_WORDS]>,
@@ -83,7 +85,15 @@ struct Marks {
 }
 impl Marks {
     fn new() -> Marks {
-        Marks { key: vec![0; MARKS], stamp: vec![0; MARKS], bloom: [0; 32], row: vec![[0.0; MAX_WORDS]; MARKS], epoch: 0, used: 0 }
+        Marks {
+            key: vec![0; MARKS],
+            stamp: vec![0; MARKS],
+            mask: vec![0; MARKS],
+            bloom: [0; 32],
+            row: vec![[0.0; MAX_WORDS]; MARKS],
+            epoch: 0,
+            used: 0,
+        }
     }
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -118,23 +128,27 @@ impl Marks {
             self.used += 1;
             self.stamp[i] = self.epoch;
             self.key[i] = id;
+            self.mask[i] = 0;
             let b = (h >> 21) as usize & 2047;
             self.bloom[b >> 6] |= 1u64 << (b & 63);
             self.row[i] = [0.0; MAX_WORDS];
         }
-        let r = &mut self.row[i][word];
-        *r = r.max(score);
+        if score > 0.0 {
+            self.mask[i] |= 1u16 << word;
+            let r = &mut self.row[i][word];
+            *r = r.max(score);
+        }
         true
     }
     #[inline(always)]
-    fn get(&self, id: u32) -> Option<&[f32; MAX_WORDS]> {
+    fn get(&self, id: u32) -> Option<(u16, &[f32; MAX_WORDS])> {
         let h = id.wrapping_mul(0x9E37_79B1);
         let b = (h >> 21) as usize & 2047;
         if (self.bloom[b >> 6] & (1u64 << (b & 63))) == 0 {
             return None;
         }
         let (i, found) = self.slot(id, h);
-        found.then(|| &self.row[i])
+        found.then(|| (self.mask[i], &self.row[i]))
     }
 }
 // a set of entry numbers, emptied by raising a counter
@@ -194,15 +208,16 @@ const ADM_CACHE: usize = 512;
 #[derive(Clone, Copy)]
 struct AdmMeta {
     stamp: u16,
-    has_any: u8,
-    _pad: u8,
+    nb_mask: u16,
+    fb_mask: u16,
+    near_exact: u16,
+    all_exact: u16,
+    _pad: u16,
     adm: u32,
-    near_exact: u32,
-    all_exact: u32,
 }
 impl Default for AdmMeta {
     fn default() -> Self {
-        AdmMeta { stamp: 0, has_any: 0, _pad: 0, adm: NONE, near_exact: 0, all_exact: 0 }
+        AdmMeta { stamp: 0, nb_mask: 0, fb_mask: 0, near_exact: 0, all_exact: 0, _pad: 0, adm: NONE }
     }
 }
 #[derive(Clone, Copy)]
@@ -1091,14 +1106,15 @@ fn score_class_words(
     let mut cb = [0.0f32; MAX_WORDS];
     let mut cm = 0u32;
     let mut any = false;
+    let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
     s.class(class_id).words(|t| {
         let pre = begins(t);
-        let row = m.get(t);
-        if row.is_none() && pre == 0.0 {
-            return;
-        }
-        for i in 0..nt {
-            let mut r = row.map_or(0.0, |r| r[i]);
+        let hit = m.get(t);
+        let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let mut r = hit.map_or(0.0, |(_, row)| row[i]);
             if i == nt - 1 {
                 r = r.max(pre);
             }
@@ -1112,6 +1128,20 @@ fn score_class_words(
         }
     });
     (any, cm, cb)
+}
+
+#[inline(always)]
+fn walk_names(post_off: &[u32], post_data: &[u8], ex: &Ex, mut each: impl FnMut(u32) -> bool) {
+    for &(id, _) in &ex.ids {
+        if !Shard::walk_postings_raw(post_off, post_data, id, &mut each) {
+            return;
+        }
+    }
+    for id in ex.range.0..ex.range.1 {
+        if !Shard::walk_postings_raw(post_off, post_data, id, &mut each) {
+            return;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1222,22 +1252,7 @@ fn run(
 
     // ---- the entries to check: every entry of a word that is not too common; else the most important ones of
     // the rarest word and those around the centre of the map
-    let names = |i: usize, each: &mut dyn FnMut(u32) -> bool| {
-        for &(id, _) in &exp[i].ids {
-            for e in s.postings(id) {
-                if !each(e) {
-                    return;
-                }
-            }
-        }
-        for id in exp[i].range.0..exp[i].range.1 {
-            for e in s.postings(id) {
-                if !each(e) {
-                    return;
-                }
-            }
-        }
-    };
+    let (post_off, post_data) = s.post_slices();
     // Every answer names or lies in every word of the query (all but one, from three words on). So it is enough
     // to start from the rarest word: the entries that carry it in their name, and the entries of the places it
     // names that carry another word of the query. When typos are tried the second rarest too, should the rarest
@@ -1260,7 +1275,7 @@ fn run(
                 skipped_pivot = true;
                 continue;
             }
-            names(i, &mut |e| {
+            walk_names(post_off, post_data, &exp[i], |e| {
                 cands.push(e);
                 true
             });
@@ -1278,7 +1293,7 @@ fn run(
                 s.adm_members(a, |e| set.add(e));
             }
             for k in (0..nt).filter(|&k| k != i && exp[k].bytes <= WALK_BYTES) {
-                names(k, &mut |e| {
+                walk_names(post_off, post_data, &exp[k], |e| {
                     if set.has(e) {
                         cands.push(e);
                     }
@@ -1298,13 +1313,13 @@ fn run(
                 }
                 set.clear();
                 let mut held = 0;
-                names(u, &mut |e| {
+                walk_names(post_off, post_data, &exp[u], |e| {
                     set.add(e);
                     held += 1;
                     held < SET_IDS
                 });
                 if both && exp[v].bytes <= COMMON_WALK {
-                    names(v, &mut |e| {
+                    walk_names(post_off, post_data, &exp[v], |e| {
                         if set.has(e) {
                             cands.push(e);
                         }
@@ -1333,7 +1348,7 @@ fn run(
                 !is_last_pfx && !is_kind && exp[k].bytes.saturating_add(exp[k].place_bytes) <= max_walk
             }) {
                 set.clear();
-                names(k, &mut |e| {
+                walk_names(post_off, post_data, &exp[k], |e| {
                     set.add(e);
                     true
                 });
@@ -1356,13 +1371,13 @@ fn run(
             }
             set.clear();
             let mut held = 0;
-            names(u, &mut |e| {
+            walk_names(post_off, post_data, &exp[u], |e| {
                 set.add(e);
                 held += 1;
                 held < SET_IDS
             });
             if both && exp[v].bytes <= COMMON_WALK {
-                names(v, &mut |e| {
+                walk_names(post_off, post_data, &exp[v], |e| {
                     if set.has(e) {
                         cands.push(e);
                     }
@@ -1386,7 +1401,7 @@ fn run(
                     around(s, lon, lat, set, near);
                 } else {
                     let mut n = 0;
-                    names(u, &mut |e| {
+                    walk_names(post_off, post_data, &exp[u], |e| {
                         cands.push(e);
                         n += 1;
                         n < 1500
@@ -1425,7 +1440,7 @@ fn run(
         if p.bbox.is_some() || (p.lon.is_some() && p.lat.is_some()) {
             set.clear();
             let mut held = 0;
-            names(i, &mut |e| {
+            walk_names(post_off, post_data, &exp[i], |e| {
                 set.add(e);
                 held += 1;
                 held < SET_IDS
@@ -1484,6 +1499,8 @@ fn run(
                     && text::split_suffix(w, s.meta.langs).is_some_and(|(_, suf)| text::is_street_kind(suf, s.meta.langs))
             }));
     let mut cursor = (usize::MAX, 0usize, 0usize);
+    let hot = s.hot_view();
+    let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
     let pos_geo = p.lon.zip(p.lat).map(|(lon, lat)| {
         let kx = 111_320.0 * lat.to_radians().cos();
         let kind_scale = (crate::world::view_km(lat, p.zoom) / 4.0).max(0.5) as f32;
@@ -1492,9 +1509,17 @@ fn run(
     let ncands = cands.len();
     for (ci, &id) in cands.iter().enumerate() {
         if ci + 4 < ncands {
-            s.prefetch_ent(cands[ci + 4], cands[(ci + 12).min(ncands - 1)]);
+            let near_id = cands[ci + 4];
+            let far_id = cands[(ci + 12).min(ncands - 1)];
+            match hot {
+                Some(h) => h.prefetch(near_id, far_id),
+                None => s.prefetch_ent(near_id, far_id),
+            }
         }
-        let (mut e, n) = s.ent_tokens(id, &mut toks, &mut cursor);
+        let (mut e, n) = match hot {
+            Some(h) => h.ent_hot(id, Some(&mut toks)),
+            None => s.ent_tokens(id, &mut toks, &mut cursor),
+        };
         // Apply Photon filter before token/adm/house scoring so excluded layers and tags never crowd out
         // matching hits or waste scoring work.
         let (mut entry_ok, mut cc_ok) = (true, true);
@@ -1553,15 +1578,8 @@ fn run(
         let (mut name_mask, mut exact_name_mask, mut clean_name_mask, mut alt_mask, mut alt_any_mask) = (0u32, 0u32, 0u32, 0u32, 0u32);
         let named = nn + e.nx as usize;
         for (j, &t) in toks[..n].iter().enumerate() {
-            let role = if j < nw {
-                1.0
-            } else if j < named {
-                0.92
-            } else {
-                0.7
-            };
             let pre = begins(t);
-            let row = m.get(t);
+            let hit = m.get(t);
             if has_num_word && j < nn {
                 for (k, &word) in num_word.iter().enumerate().take(32) {
                     if word == t {
@@ -1573,11 +1591,21 @@ fn run(
                     }
                 }
             }
-            if row.is_none() && pre == 0.0 {
+            let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+            if bits == 0 {
                 continue;
             }
-            for i in 0..nt {
-                let mut r = row.map_or(0.0, |r| r[i]);
+            let role = if j < nw {
+                1.0
+            } else if j < named {
+                0.92
+            } else {
+                0.7
+            };
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let mut r = hit.map_or(0.0, |(_, row)| row[i]);
                 if i == nt - 1 {
                     r = r.max(pre);
                 }
@@ -1676,67 +1704,73 @@ fn run(
             if meta.stamp != adm_cache.epoch || meta.adm != e.adm {
                 let a = s.adm(e.adm);
                 let (mut nb, mut fb) = ([0.0f32; MAX_WORDS], [0.0f32; MAX_WORDS]);
-                let (mut ne, mut fe) = (0u32, 0u32);
-                let mut has_any = false;
+                let (mut ne, mut fe) = (0u16, 0u16);
+                let (mut nb_mask, mut fb_mask) = (0u16, 0u16);
                 a.near(|t| {
                     let pre = begins(t);
-                    let row = m.get(t);
-                    if row.is_none() && pre == 0.0 {
-                        return;
-                    }
-                    for i in 0..nt {
-                        let mut r = row.map_or(0.0, |r| r[i]);
+                    let hit = m.get(t);
+                    let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut r = hit.map_or(0.0, |(_, row)| row[i]);
                         if i == nt - 1 {
                             r = r.max(pre);
                         }
                         if r > 0.0 {
-                            has_any = true;
+                            nb_mask |= 1u16 << i;
                             nb[i] = nb[i].max(r);
-                            if r >= 0.999 && i < 32 {
-                                ne |= 1 << i;
+                            if r >= 0.999 {
+                                ne |= 1u16 << i;
                             }
                         }
                     }
                 });
                 a.far(|t| {
                     let pre = begins(t);
-                    let row = m.get(t);
-                    if row.is_none() && pre == 0.0 {
-                        return;
-                    }
-                    for i in 0..nt {
-                        let mut r = row.map_or(0.0, |r| r[i]);
+                    let hit = m.get(t);
+                    let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut r = hit.map_or(0.0, |(_, row)| row[i]);
                         if i == nt - 1 {
                             r = r.max(pre);
                         }
                         if r > 0.0 {
-                            has_any = true;
+                            fb_mask |= 1u16 << i;
                             fb[i] = fb[i].max(r);
-                            if r >= 0.999 && i < 32 {
-                                fe |= 1 << i;
+                            if r >= 0.999 {
+                                fe |= 1u16 << i;
                             }
                         }
                     }
                 });
                 meta.stamp = adm_cache.epoch;
                 meta.adm = e.adm;
+                meta.nb_mask = nb_mask;
+                meta.fb_mask = fb_mask;
                 meta.near_exact = ne;
                 meta.all_exact = ne | fe;
-                meta.has_any = has_any as u8;
-                if has_any {
+                if (nb_mask | fb_mask) != 0 {
                     adm_cache.scores[slot_idx] = AdmScores { nb, fb };
                 }
             }
-            adm_near_exact = meta.near_exact;
-            adm_all_exact = meta.all_exact;
-            if meta.has_any != 0 {
+            adm_near_exact = meta.near_exact as u32;
+            adm_all_exact = meta.all_exact as u32;
+            let (mut nb_m, mut fb_m) = (meta.nb_mask, meta.fb_mask);
+            if (nb_m | fb_m) != 0 {
                 let sc = &adm_cache.scores[slot_idx];
-                let far_role = if e.kind == 0 { 0.7 } else { FAR_ROLE };
-                for i in 0..nt {
-                    if sc.nb[i] > 0.0 {
-                        best[i] = best[i].max(sc.nb[i] * 0.7);
-                    }
-                    if sc.fb[i] > 0.0 {
+                while nb_m != 0 {
+                    let i = nb_m.trailing_zeros() as usize;
+                    nb_m &= nb_m - 1;
+                    best[i] = best[i].max(sc.nb[i] * 0.7);
+                }
+                if fb_m != 0 {
+                    let far_role = if e.kind == 0 { 0.7 } else { FAR_ROLE };
+                    while fb_m != 0 {
+                        let i = fb_m.trailing_zeros() as usize;
+                        fb_m &= fb_m - 1;
                         best[i] = best[i].max(sc.fb[i] * far_role);
                     }
                 }
@@ -1886,8 +1920,9 @@ fn run(
         // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
         // same first two digits)
         let (mut area_named, mut in_area) = (false, false);
-        // (v4: postcode, house number and house numbers are in the cold record, read only for a query with numbers)
-        if !nums.is_empty() {
+        // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
+        // candidates that have none of those fields according to their hot row)
+        if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr()) {
             s.ent_cold(&mut e);
         }
         // (a postcode is normalised once a query, however many candidates share it)
@@ -2053,8 +2088,8 @@ fn run(
             // bounding box for streets so long highways/avenues are not penalized by a far centroid
             let (px, py) = if num != NONE {
                 (hx as f64 / UNIT, hy as f64 / UNIT)
-            } else if let Some([w, n, ea, s]) = e.ext {
-                if e.kind == 1 {
+            } else if e.kind == 1 {
+                if let Some([w, n, ea, s]) = hot.map_or(e.ext, |h| h.street_ext(&e)) {
                     (lon.clamp(w as f64 / UNIT, ea as f64 / UNIT), lat.clamp(s as f64 / UNIT, n as f64 / UNIT))
                 } else {
                     (e.lon(), e.lat())
@@ -2070,8 +2105,9 @@ fn run(
                 score += 3.0 + 3.0 / (1.0 + km as f32 / kind_scale);
             }
         }
-        // (v4: the name is in the cold record; the few hits that are looked at below read it then)
-        hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, e.name, e.kind));
+        // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
+        let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
+        hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, hit_name, e.kind));
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {
@@ -2109,7 +2145,7 @@ fn run(
     let mut kept: Vec<(u32, u32, i32, i32, u8)> = Vec::new();
     let mut push_dedup = |slice: &[(Hit, u32, u8)]| {
         for &(h, name, kind) in slice {
-            let name = if s.v4 { s.ent(h.ent).name } else { name };
+            let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };
             let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
             if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
                 continue;

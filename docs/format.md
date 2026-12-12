@@ -96,7 +96,7 @@ under `hot`.
 | --- | --- |
 | flags: kind (place, street, object), has extent, has house numbers, has an OpenStreetMap id, has an English name, has an address of its own, joined name | 1 byte |
 | importance | 1 byte |
-| address type and place size | 1 byte |
+| address type (bits 0..3), place size (bits 4..6), has postcode (bit 7) | 1 byte |
 | counts: display words, name words, extra words, street words | 4 bytes |
 | class | `hot.class` bytes |
 | place tuple (plus one, 0 for none) | `hot.adm` bytes |
@@ -119,7 +119,7 @@ or postcode:
 | Cold record field | Size |
 | --- | --- |
 | name | varint |
-| postcode (plus one, 0 for none) | varint |
+| postcode | varint, optional (present when bit 7 of rank is set) |
 | OpenStreetMap id and type: `id << 2 \| type` (1 node, 2 way, 3 relation; 0 and one more byte for any other) | varint, optional |
 | extent of what is not a street | as below, optional |
 | English name | varint, optional |

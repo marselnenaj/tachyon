@@ -1488,7 +1488,7 @@ impl Builder {
                             let (x, y) = (unit(d.x), unit(d.y));
                             rows.push(flags);
                             rows.push((d.imp.clamp(0.0, 1.0) * 255.0).round() as u8);
-                            rows.push(d.rank);
+                            rows.push(d.rank | if d.postcode != 0 { format::R_POSTCODE } else { 0 });
                             rows.extend_from_slice(&counts[i]);
                             le(d.class, hot.class, &mut rows);
                             le(d.adm.wrapping_add(1), hot.adm, &mut rows);
@@ -1507,7 +1507,9 @@ impl Builder {
                                 put_ext(d.ext.map(unit), x, y, &mut area);
                             }
                             put(sid[d.names[0] as usize] as u64, &mut cold);
-                            put(opt(d.postcode), &mut cold);
+                            if d.postcode != 0 {
+                                put(sid[d.postcode as usize] as u64, &mut cold);
+                            }
                             if flags & format::F_OSM != 0 {
                                 assert!(d.osm_id < 1 << 62, "an OSM id over 62 bits");
                                 let t = match d.osm_type {

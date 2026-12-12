@@ -882,8 +882,11 @@ impl World {
             let mut cur = (usize::MAX, 0usize, 0usize);
             s.cell(e.x.div_euclid(CELL), e.y.div_euclid(CELL), |id| {
                 if found.is_none() {
-                    // (v4: the OSM id is in the cold record)
+                    // (v4: check kind from the hot row before decoding the cold record for the OSM id)
                     let mut c = s.ent_cursor(id, &mut cur);
+                    if c.kind != 2 {
+                        return;
+                    }
                     s.ent_cold(&mut c);
                     if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
                         found = Some((id, c.x, c.y));
@@ -983,6 +986,7 @@ impl World {
                     class_ok.resize(s.n_classes(), 0);
                 }
                 let strs = s.strs();
+                let hot = s.hot_view();
                 for r in 0..=rings {
                     for dx in -r..=r {
                         if dx.abs() > rings_x {
@@ -1003,7 +1007,10 @@ impl World {
                                 if !seen_ent.insert((i as u16, id)) {
                                     return;
                                 }
-                                let e = s.ent_cursor(id, &mut ent_cur);
+                                let e = match hot {
+                                    Some(h) => h.ent_hot(id, None).0,
+                                    None => s.ent_cursor(id, &mut ent_cur),
+                                };
                                 let mut entry_ok = allow_atype[ent_atype(&e)];
                                 let mut cc_ok: Option<bool> = None;
                                 if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
