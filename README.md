@@ -111,11 +111,12 @@ tachyon query --data shards --at 16.37,48.21 Mariahilfer Str 120
 
 ### Docker (standalone)
 
-A prebuilt image for `linux/amd64` and `linux/arm64` is published to [`ghcr.io/marselnenaj/tachyon`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon): `latest` follows `main`, and each release tag `vX.Y.Z` is published as `X.Y.Z` and `X.Y`. The image holds only the static binary (about 2.6 MB, `FROM scratch`) and runs as user `65534`.
+A prebuilt image for `linux/amd64` and `linux/arm64` is published to [`ghcr.io/marselnenaj/tachyon`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon): `latest` follows `main`, and each release tag `vX.Y.Z` is published as `X.Y.Z` and `X.Y`. The image holds only the static binary (about 2.6 MB, `FROM scratch`) and runs as user `65534`. Both [compose.yml](compose.yml) and the command below run with a read-only root filesystem, all Linux capabilities dropped, and `no-new-privileges`:
 
 ```sh
 docker pull ghcr.io/marselnenaj/tachyon
-docker run -p 8789:8789 -v "$PWD/shards:/data:ro" ghcr.io/marselnenaj/tachyon
+docker run --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+  -p 127.0.0.1:8789:8789 -v "$PWD/shards:/data:ro" ghcr.io/marselnenaj/tachyon
 ```
 
 `tachyon serve` handles `SIGTERM` and `SIGINT` directly, so `docker stop` exits immediately without `--init`. To build the image yourself: `docker build -t tachyon .`
@@ -158,7 +159,7 @@ tachyon build --pbf austria-latest.osm.pbf --cc at --out shards
 5. **Simplified street polylines.** Streets store compact polylines indexed across grid cells for accurate, sub-millisecond `/reverse` lookups along long roads.
 6. **Zero-downtime hot-swap.** Drop fresh `.idx` files into `--data`. Tachyon detects changes within 30 seconds, warms only the new shards within available headroom, and swaps them in atomically without a restart.
 
-Supported query types include abbreviations (`Mariahilfer Str 120`, `350 N State St`, `350 NW Glisan St`), compound and half-hyphenated words (`mariahilferstrasse`, `Maria Theresienstraße`, `Franz Josefskai`), spaced house-number letters (`Mariahilfer Str 12 a`), lettered and locality-qualified postcodes (`SW1A 1AA`, `1012 AB`, `9490 Vaduz`), global landmarks without a map position (`Eiffel Tower`, `Colosseum`, `Central Park`), live prefixes (`stephansp`), typos (`Innsbruk`, `Lisbn`), German phonetics (`Daliastraße`), house number ranges (`Hauptstraße 14`), POI categories (`Apotheke`, `pharmacy`), cross-script transliteration (`athina`, `beograd`) and Japanese block addresses (`丸の内1-9-1`, `東京タ`). House-number hits preserve OpenStreetMap `osm_type` and `osm_id` alongside places, streets and POIs.
+Supported query types include abbreviations (`Mariahilfer Str 120`, `350 N State St`, `350 NW Glisan St`, `Pje`, `Gral`), compound and half-hyphenated words (`mariahilferstrasse`, `Maria Theresienstraße`, `Franz Josefskai`), spaced house-number letters and unit suffixes (`Mariahilfer Str 12 a`, `DEPTO 503`, `TOP 5`), lettered, locality-qualified and Excel leading-zero postcodes (`SW1A 1AA`, `1012 AB`, `9490 Vaduz`, `7980 -> 07980`), trailing country qualifiers (`Cambridge, UK`, `Dubai, UAE`), bilingual slash names (`San Sebastian`), global landmarks without a map position (`Eiffel Tower`, `Colosseum`, `Central Park`), live prefixes (`stephansp`), typos (`Innsbruk`, `Lisbn`), German phonetics (`Daliastraße`), house number ranges (`Hauptstraße 14`), POI categories (`Apotheke`, `pharmacy`), cross-script transliteration (`athina`, `beograd`) and Japanese block addresses (`丸の内1-9-1`, `東京タ`). House-number hits preserve OpenStreetMap `osm_type` and `osm_id` alongside places, streets and POIs.
 
 Full binary specification: [docs/format.md](docs/format.md). Data sources and build pipeline: [docs/pipeline.md](docs/pipeline.md).
 
@@ -174,10 +175,10 @@ Point any existing Photon client at Tachyon without changing request or response
 | --- | --- | --- |
 | `GET /api` | `q`, `lat`, `lon`, `zoom`, `limit`, `lang` (`en`, `de`, `fr`, `it`), `bbox`, `osm_tag`, `layer`, `session`, `debug=1` | Photon GeoJSON (`Accept-Encoding: gzip` cuts wire size by ~75 %). `X-Shards` lists queried shards; `debug=1` adds per-hit match and score diagnostics. |
 | `GET /reverse` | `lon`, `lat`, `limit`, `radius` (km, default `1.0`, clamped `0.01`-`5.0`), `lang`, `osm_tag`, `layer` (including `layer=address` for house numbers only, default `limit=50`, max `500`) | Nearest house, POI, street or place in Photon GeoJSON. |
-| `GET /structured` | `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `countrycode` | Structured address lookup in Photon GeoJSON. |
+| `GET /structured` | `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `countrycode`, `lat`, `lon`, `limit`, `lang`, `osm_tag`, `layer`, `debug=1` | Structured address lookup in Photon GeoJSON (`debug=1` adds match diagnostics). |
 | `GET /status` | none | Service status and newest shard `import_date`. |
 | `GET /health` | none | `503` while hot sections warm, `200` once ready, with shard list and recent latency percentiles. |
-| `GET /metrics` | none | Prometheus counters and histograms (`tachyon_requests_total`, per-stage CPU seconds, shed counts, shard hits). |
+| `GET /metrics` | none | Prometheus counters and histograms (`tachyon_requests_total`, per-stage CPU seconds, shed counts, shard hits). Keep internal behind your reverse proxy. |
 
 ### Server flags (`tachyon serve`)
 
