@@ -484,11 +484,12 @@ pub struct Fc<'a> {
 }
 
 impl<'a> Fc<'a> {
-    fn head(&self, b: usize) -> &'a str {
-        let Some(&off) = self.blocks.get(b) else { return "" };
+    #[inline(always)]
+    fn head_bytes(&self, b: usize) -> &'a [u8] {
+        let Some(&off) = self.blocks.get(b) else { return b"" };
         let mut p = off as usize;
         let n = get(self.data, &mut p) as usize;
-        self.data.get(p..p.saturating_add(n)).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("")
+        self.data.get(p..p.saturating_add(n)).unwrap_or(b"")
     }
     /// The string with this number, written into `buf`.
     pub fn get<'b>(&self, id: u32, buf: &'b mut String) -> &'b str {
@@ -520,42 +521,79 @@ impl<'a> Fc<'a> {
         s
     }
     /// The number of the first string that is not below `s`.
+    #[inline]
     pub fn lower_bound(&self, s: &str) -> u32 {
-        // the last block whose first string is not above s
+        self.lower_bound_bytes(s.as_bytes())
+    }
+    /// Exact lookup in one binary search and one stack-buffered block walk (zero heap allocation).
+    pub fn find(&self, s: &str) -> Option<u32> {
+        let target = s.as_bytes();
         let (mut lo, mut hi) = (0usize, self.blocks.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.head(mid) <= s {
+            if self.head_bytes(mid) <= target {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         if lo == 0 {
-            return 0;
+            return None;
         }
         let b = lo - 1;
-        let mut found = self.len.min(((b + 1) * FC_BLOCK) as u32);
-        let mut buf = String::new();
-        self.scan((b * FC_BLOCK) as u32, found, &mut buf, |id, w| {
-            if w >= s {
-                found = id;
-                return false;
+        let start = (b * FC_BLOCK) as u32;
+        let end = self.len.min(((b + 1) * FC_BLOCK) as u32);
+        let &off = self.blocks.get(b)?;
+        let mut p = off as usize;
+        let n = get(self.data, &mut p) as usize;
+        let first = self.data.get(p..p.saturating_add(n))?;
+        match first.cmp(target) {
+            std::cmp::Ordering::Equal => return Some(start),
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Less => {}
+        }
+        let mut v = FcBuf::new();
+        v.extend(first);
+        p += n;
+        for id in start + 1..end {
+            let lcp = get(self.data, &mut p) as usize;
+            let n = get(self.data, &mut p) as usize;
+            let rest = self.data.get(p..p.saturating_add(n))?;
+            v.truncate(lcp);
+            v.extend(rest);
+            p += n;
+            match v.as_bytes().cmp(target) {
+                std::cmp::Ordering::Equal => return Some(id),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => {}
             }
-            true
-        });
-        found
-    }
-    pub fn find(&self, s: &str) -> Option<u32> {
-        let i = self.lower_bound(s);
-        let mut buf = String::new();
-        (i < self.len && self.get(i, &mut buf) == s).then_some(i)
+        }
+        None
     }
     /// The numbers [lo, hi) of the strings that begin with `p`.
     pub fn prefix_range(&self, p: &str) -> (u32, u32) {
-        let lo = self.lower_bound(p);
-        let mut end = p.as_bytes().to_vec();
-        // the smallest string above everything that begins with p
+        let pb = p.as_bytes();
+        let lo = self.lower_bound_bytes(pb);
+        if pb.len() <= 64 {
+            let mut end = [0u8; 64];
+            let mut len = pb.len();
+            end[..len].copy_from_slice(pb);
+            // the smallest byte string above everything that begins with p
+            while len > 0 {
+                len -= 1;
+                if end[len] < 0xFF {
+                    end[len] += 1;
+                    len += 1;
+                    break;
+                }
+            }
+            if len == 0 {
+                return (lo, self.len);
+            }
+            let hi = self.lower_bound_bytes(&end[..len]);
+            return (lo, hi.max(lo));
+        }
+        let mut end = pb.to_vec();
         while let Some(last) = end.pop() {
             if last < 0xFF {
                 end.push(last + 1);
@@ -573,7 +611,7 @@ impl<'a> Fc<'a> {
         let (mut lo, mut hi) = (0usize, self.blocks.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.head(mid).as_bytes() <= s {
+            if self.head_bytes(mid) <= s {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -583,16 +621,30 @@ impl<'a> Fc<'a> {
             return 0;
         }
         let b = lo - 1;
-        let mut found = self.len.min(((b + 1) * FC_BLOCK) as u32);
-        let mut buf = String::new();
-        self.scan((b * FC_BLOCK) as u32, found, &mut buf, |id, w| {
-            if w.as_bytes() >= s {
-                found = id;
-                return false;
+        let start = (b * FC_BLOCK) as u32;
+        let end = self.len.min(((b + 1) * FC_BLOCK) as u32);
+        let Some(&off) = self.blocks.get(b) else { return end };
+        let mut p = off as usize;
+        let n = get(self.data, &mut p) as usize;
+        let Some(first) = self.data.get(p..p.saturating_add(n)) else { return end };
+        if first >= s {
+            return start;
+        }
+        let mut v = FcBuf::new();
+        v.extend(first);
+        p += n;
+        for id in start + 1..end {
+            let lcp = get(self.data, &mut p) as usize;
+            let n = get(self.data, &mut p) as usize;
+            let Some(rest) = self.data.get(p..p.saturating_add(n)) else { return end };
+            v.truncate(lcp);
+            v.extend(rest);
+            p += n;
+            if v.as_bytes() >= s {
+                return id;
             }
-            true
-        });
-        found
+        }
+        end
     }
     /// The strings with these numbers (in ascending order), each given to `each`: the strings of one block are
     /// decoded in one walk, not one walk each.
@@ -1217,15 +1269,25 @@ impl Shard {
         let off: &[u32] = cast(self.s(Sec::AdmMemOff));
         (off[adm as usize + 1] - off[adm as usize]) as usize
     }
-    /// The entries that lie in a place tuple, in rank order.
-    pub fn adm_members(&self, adm: u32, mut each: impl FnMut(u32)) {
-        let off: &[u32] = cast(self.s(Sec::AdmMemOff));
-        let b = &self.s(Sec::AdmMem)[off[adm as usize] as usize..off[adm as usize + 1] as usize];
+    /// Hoisted `(adm_mem_off, adm_mem_data)` slices for fast place-member walks in `search::gather`.
+    #[inline]
+    pub fn adm_mem_slices(&self) -> (&[u32], &[u8]) {
+        (cast(self.s(Sec::AdmMemOff)), self.s(Sec::AdmMem))
+    }
+    /// Walks the entries that lie in a place tuple using pre-fetched slices.
+    #[inline]
+    pub fn walk_adm_members_raw(off: &[u32], data: &[u8], adm: u32, mut each: impl FnMut(u32)) {
+        let b = &data[off[adm as usize] as usize..off[adm as usize + 1] as usize];
         let (mut p, mut id) = (0, 0u32);
         while p < b.len() {
             id += get(b, &mut p) as u32;
             each(id);
         }
+    }
+    /// The entries that lie in a place tuple, in rank order.
+    pub fn adm_members(&self, adm: u32, each: impl FnMut(u32)) {
+        let (off, data) = self.adm_mem_slices();
+        Self::walk_adm_members_raw(off, data, adm, each);
     }
     fn post_off(&self) -> &[u32] {
         cast(self.s(Sec::PostOff))
@@ -1580,6 +1642,34 @@ impl Shard {
             }
         }
     }
+    /// Walks a street's house number coordinates `(index, x, y)` without decoding number strings or UTF-8 suffixes.
+    /// Used on the reverse geocoding hot path where only spatial distance is needed.
+    #[inline]
+    pub fn num_coords(&self, e: &Ent, mut each: impl FnMut(u32, i32, i32)) {
+        if e.nnum == 0 {
+            return;
+        }
+        let mut full = *e;
+        self.ent_cold(&mut full);
+        let e = &full;
+        let Some(b) = usize::try_from(e.num_off).ok().and_then(|at| self.s(Sec::NumData).get(at..)) else { return };
+        let mut p = 0;
+        let (mut x, mut y) = (e.x, e.y);
+        for i in 0..e.nnum {
+            let v = get(b, &mut p);
+            if v & 1 != 0 {
+                let Some(&len) = b.get(p) else { return };
+                let next = p + 1 + len as usize;
+                if next > b.len() {
+                    return;
+                }
+                p = next;
+            }
+            x += get_signed(b, &mut p) as i32;
+            y += get_signed(b, &mut p) as i32;
+            each(i, x, y);
+        }
+    }
     pub fn num(&self, e: &Ent, i: u32) -> Option<(String, i32, i32)> {
         let mut out = None;
         self.nums(e, |k, n| {
@@ -1662,22 +1752,20 @@ impl Shard {
         }
         None
     }
+    /// Hoisted view over this shard's spatial grid for ring and box scans without repeated section lookups.
+    #[inline]
+    pub fn grid_view(&self) -> GridView<'_> {
+        GridView {
+            keys: cast(self.s(Sec::GridKeys)),
+            off: cast(self.s(Sec::GridOff)),
+            data: self.s(Sec::GridData),
+            ox: self.meta.origin[0].div_euclid(CELL),
+            oy: self.meta.origin[1].div_euclid(CELL),
+        }
+    }
     /// The entries in the grid cell around a point (in units), most important first.
-    pub fn cell(&self, cx: i32, cy: i32, mut each: impl FnMut(u32)) {
-        let (cx, cy) = (cx - self.meta.origin[0].div_euclid(CELL), cy - self.meta.origin[1].div_euclid(CELL));
-        if !(0..65536).contains(&cx) || !(0..65536).contains(&cy) {
-            return;
-        }
-        let key = (cx as u32) << 16 | cy as u32;
-        let keys: &[u32] = cast(self.s(Sec::GridKeys));
-        let Ok(i) = keys.binary_search(&key) else { return };
-        let off: &[u32] = cast(self.s(Sec::GridOff));
-        let b = &self.s(Sec::GridData)[off[i] as usize..off[i + 1] as usize];
-        let (mut p, mut id) = (0, 0u32);
-        while p < b.len() {
-            id += get(b, &mut p) as u32;
-            each(id);
-        }
+    pub fn cell(&self, cx: i32, cy: i32, each: impl FnMut(u32)) {
+        self.grid_view().cell(cx, cy, each);
     }
     /// The dictionary words with this phonetic code.
     pub fn phon(&self, hash: u32, mut each: impl FnMut(u32)) {
@@ -1721,58 +1809,19 @@ impl Shard {
     pub fn cover(&self) -> &[u8] {
         self.s(Sec::Cover)
     }
-    /// Where the lines of street `id` begin in `GeomData`, if it has any.
+    /// Hoisted view over this shard's street polylines so reverse geocoding avoids repeated section lookups.
     #[inline]
-    fn geom_at(&self, id: u32) -> Option<usize> {
-        let idx: &[u64] = cast(self.s(Sec::GeomOff));
-        if !self.v4 {
-            // one entry a street
-            let &entry = idx.get(idx.partition_point(|&v| (v >> 32) < id as u64))?;
-            return ((entry >> 32) as u32 == id).then_some((entry as u32) as usize);
+    pub fn geom_view(&self) -> GeomView<'_> {
+        GeomView {
+            idx: cast(self.s(Sec::GeomOff)),
+            data: self.s(Sec::GeomData),
+            v4: self.v4,
         }
-        // one entry a block of `GEOM_BLOCK` streets: its first street and where the block begins. A block is the
-        // length of its head, then for every street after the first how far its number is from the street
-        // before and how long that street's lines are, then the lines of its streets one after the other.
-        let data = self.s(Sec::GeomData);
-        let &entry = idx.get(idx.partition_point(|&v| (v >> 32) <= id as u64).checked_sub(1)?)?;
-        let mut p = (entry as u32) as usize;
-        let head = get(data, &mut p) as usize;
-        // (in a damaged file the head may reach past the section, or say nothing true: the walk stays inside
-        // it and ends after a block's worth of streets)
-        let end = p.checked_add(head).filter(|&end| end <= data.len())?;
-        let (mut cur, mut at) = (entry >> 32, end);
-        for _ in 1..GEOM_BLOCK {
-            if cur >= id as u64 || p >= end {
-                break;
-            }
-            cur = cur.wrapping_add(get(data, &mut p));
-            at = at.checked_add(get(data, &mut p) as usize)?;
-        }
-        (cur == id as u64).then_some(at)
     }
     /// Simplified polylines of a street (each polyline as `(x, y)` in units of 1e-5 degrees).
     /// Returns true if the street had stored geometry.
-    pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, mut each: impl FnMut(&[(i32, i32)])) -> bool {
-        let data = self.s(Sec::GeomData);
-        let Some(mut p) = self.geom_at(id).filter(|&p| p < data.len()) else { return false };
-        let n_lines = get(data, &mut p) as usize;
-        for _ in 0..n_lines.min(64) {
-            let n_pts = get(data, &mut p) as usize;
-            pts.clear();
-            let (mut x, mut y) = (ex, ey);
-            for _ in 0..n_pts.min(256) {
-                if p >= data.len() {
-                    break;
-                }
-                x += get_signed(data, &mut p) as i32;
-                y += get_signed(data, &mut p) as i32;
-                pts.push((x, y));
-            }
-            if pts.len() >= 2 {
-                each(pts);
-            }
-        }
-        true
+    pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, each: impl FnMut(&[(i32, i32)])) -> bool {
+        self.geom_view().geom(id, ex, ey, pts, each)
     }
     /// Translated display name string id for `lang` (`de`, `fr`, `it`), if stored.
     pub fn lang_name(&self, id: u32, lang: &str) -> Option<u32> {
@@ -2001,6 +2050,118 @@ impl Iterator for Postings<'_> {
     }
 }
 
+/// Hoisted view over a shard's spatial grid (`GridKeys`, `GridOff`, `GridData`).
+#[derive(Clone, Copy)]
+pub struct GridView<'a> {
+    keys: &'a [u32],
+    off: &'a [u32],
+    data: &'a [u8],
+    ox: i32,
+    oy: i32,
+}
+impl<'a> GridView<'a> {
+    #[inline]
+    fn walk_bucket(&self, i: usize, each: &mut impl FnMut(u32)) {
+        let b = &self.data[self.off[i] as usize..self.off[i + 1] as usize];
+        let (mut p, mut id) = (0, 0u32);
+        while p < b.len() {
+            id += get(b, &mut p) as u32;
+            each(id);
+        }
+    }
+    /// Entries in one grid cell `(cx, cy)`.
+    #[inline]
+    pub fn cell(&self, cx: i32, cy: i32, mut each: impl FnMut(u32)) {
+        let (cx, cy) = (cx - self.ox, cy - self.oy);
+        if !(0..65536).contains(&cx) || !(0..65536).contains(&cy) {
+            return;
+        }
+        let key = (cx as u32) << 16 | cy as u32;
+        let Ok(i) = self.keys.binary_search(&key) else { return };
+        self.walk_bucket(i, &mut each);
+    }
+    /// Entries in all non-empty grid cells of column `cx` with `cy` in `[cy0, cy1]`, using one binary search
+    /// instead of one per cell because `GridKeys` is sorted by `(cx << 16) | cy`.
+    #[inline]
+    pub fn col_range(&self, cx: i32, cy0: i32, cy1: i32, mut each: impl FnMut(u32)) {
+        let cx = cx - self.ox;
+        if !(0..65536).contains(&cx) {
+            return;
+        }
+        let y0 = (cy0 - self.oy).max(0);
+        let y1 = (cy1 - self.oy).min(65535);
+        if y0 > y1 {
+            return;
+        }
+        let lo_key = (cx as u32) << 16 | y0 as u32;
+        let hi_key = (cx as u32) << 16 | y1 as u32;
+        let mut i = self.keys.partition_point(|&k| k < lo_key);
+        while i < self.keys.len() && self.keys[i] <= hi_key {
+            self.walk_bucket(i, &mut each);
+            i += 1;
+        }
+    }
+}
+
+/// Hoisted view over a shard's street polylines (`GeomOff`, `GeomData`).
+#[derive(Clone, Copy)]
+pub struct GeomView<'a> {
+    idx: &'a [u64],
+    data: &'a [u8],
+    v4: bool,
+}
+impl<'a> GeomView<'a> {
+    #[inline]
+    fn geom_at(&self, id: u32) -> Option<usize> {
+        let idx = self.idx;
+        if idx.is_empty() {
+            return None;
+        }
+        if !self.v4 {
+            let &entry = idx.get(idx.partition_point(|&v| (v >> 32) < id as u64))?;
+            return ((entry >> 32) as u32 == id).then_some((entry as u32) as usize);
+        }
+        let data = self.data;
+        let &entry = idx.get(idx.partition_point(|&v| (v >> 32) <= id as u64).checked_sub(1)?)?;
+        let mut p = (entry as u32) as usize;
+        let head = get(data, &mut p) as usize;
+        let end = p.checked_add(head).filter(|&end| end <= data.len())?;
+        let (mut cur, mut at) = (entry >> 32, end);
+        for _ in 1..GEOM_BLOCK {
+            if cur >= id as u64 || p >= end {
+                break;
+            }
+            cur = cur.wrapping_add(get(data, &mut p));
+            at = at.checked_add(get(data, &mut p) as usize)?;
+        }
+        (cur == id as u64).then_some(at)
+    }
+    /// Simplified polylines of a street (each polyline as `(x, y)` in units of 1e-5 degrees).
+    #[inline]
+    pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, mut each: impl FnMut(&[(i32, i32)])) -> bool {
+        let data = self.data;
+        let Some(mut p) = self.geom_at(id).filter(|&p| p < data.len()) else { return false };
+        let n_lines = get(data, &mut p) as usize;
+        for _ in 0..n_lines.min(64) {
+            let n_pts = get(data, &mut p) as usize;
+            pts.clear();
+            let (mut x, mut y) = (ex, ey);
+            for _ in 0..n_pts.min(256) {
+                if p >= data.len() {
+                    break;
+                }
+                x += get_signed(data, &mut p) as i32;
+                y += get_signed(data, &mut p) as i32;
+                pts.push((x, y));
+            }
+            if pts.len() >= 2 {
+                each(pts);
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2088,5 +2249,56 @@ mod tests {
             assert_eq!(get(&b, &mut p), v);
         }
         assert_eq!(p, b.len());
+    }
+
+    #[test]
+    fn fc_zero_alloc_lookups_match_reference() {
+        let mut words: Vec<String> = vec![
+            "".into(),
+            "a".into(),
+            "aa".into(),
+            "ab".into(),
+            "berlin".into(),
+            "berliner".into(),
+            "berlinerstrasse".into(),
+            "muenchen".into(),
+            "münchen".into(),
+            "wien".into(),
+            "zürich".into(),
+            "東京".into(),
+            "東京都".into(),
+            "a".repeat(70),
+            format!("{}b", "a".repeat(70)),
+            format!("{}c", "a".repeat(70)),
+        ];
+        // span multiple FC_BLOCK boundaries
+        for i in 0..40u32 {
+            words.push(format!("blk{i:03}"));
+            words.push(format!("blk{i:03}x"));
+        }
+        words.sort();
+        words.dedup();
+        let refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
+        let mut secs = Sections::default();
+        secs.begin(Sec::DictData).unwrap();
+        let blocks = write_front_coded(&mut secs, &refs).unwrap();
+        secs.end();
+        let data = &secs.done[0].1;
+        let fc = Fc { blocks: &blocks, data, len: refs.len() as u32 };
+
+        for (i, &w) in refs.iter().enumerate() {
+            assert_eq!(fc.find(w), Some(i as u32), "find({w:?})");
+            assert_eq!(fc.lower_bound(w), i as u32, "lower_bound({w:?})");
+        }
+        for missing in ["!", "aaa", "berl", "berlins", "blk015a", "blk016a", "zz", "東", "zzzz", &"a".repeat(71)] {
+            assert_eq!(fc.find(missing), None, "find missing({missing:?})");
+            let want = refs.partition_point(|&w| w < missing) as u32;
+            assert_eq!(fc.lower_bound(missing), want, "lower_bound missing({missing:?})");
+        }
+        for pfx in ["", "a", "ber", "blk01", "blk015", "mü", "東京", "zzz", &"a".repeat(70)] {
+            let want_lo = refs.iter().position(|w| w.starts_with(pfx)).map(|i| i as u32).unwrap_or_else(|| refs.partition_point(|&w| w < pfx) as u32);
+            let want_hi = refs.iter().rposition(|w| w.starts_with(pfx)).map(|i| (i + 1) as u32).unwrap_or(want_lo);
+            assert_eq!(fc.prefix_range(pfx), (want_lo, want_hi), "prefix_range({pfx:?})");
+        }
     }
 }

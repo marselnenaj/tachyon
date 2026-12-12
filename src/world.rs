@@ -987,6 +987,8 @@ impl World {
                 }
                 let strs = s.strs();
                 let hot = s.hot_view();
+                let grid = s.grid_view();
+                let geom = s.geom_view();
                 for r in 0..=rings {
                     for dx in -r..=r {
                         if dx.abs() > rings_x {
@@ -1000,7 +1002,7 @@ impl World {
                                 break 'shards;
                             }
                             let mut ent_cur = (usize::MAX, 0usize, 0usize);
-                            s.cell(cx + dx, cy + dy, |id| {
+                            grid.cell(cx + dx, cy + dy, |id| {
                                 if seen_ent.len() >= MAX_REVERSE_VISITED {
                                     return;
                                 }
@@ -1056,7 +1058,7 @@ impl World {
                                 if entry_ok || !addr_mode {
                                     m_sq = dist_sq(e.lon(), e.lat());
                                     if e.kind == 1 {
-                                        s.geom(id, e.x, e.y, pts, |line| {
+                                        geom.geom(id, e.x, e.y, pts, |line| {
                                             for seg in line.windows(2) {
                                                 let (d_sq, sx, sy) = seg_dist_sq(
                                                     seg[0].0 as f64 / UNIT,
@@ -1081,20 +1083,19 @@ impl World {
                                 // cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)` nearest houses
                                 if want_nums && (addr_mode || m_sq < 9_000_000.0) {
                                     if addr_mode {
-                                        s.nums(&e, |k, n| {
-                                            let d_sq = dist_sq(n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                        s.num_coords(&e, |k, nx, ny| {
+                                            let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
                                             if d_sq <= max_d_sq {
                                                 let d = d_sq.sqrt();
-                                                found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x: n.x, y: n.y }));
+                                                found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x: nx, y: ny }));
                                             }
-                                            true
                                         });
                                     } else {
                                         let keep = limit.clamp(1, 5);
                                         let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 5];
                                         let mut ntop = 0usize;
-                                        s.nums(&e, |k, n| {
-                                            let d_sq = dist_sq(n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                        s.num_coords(&e, |k, nx, ny| {
+                                            let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
                                             if d_sq <= max_d_sq && (ntop < keep || d_sq < top[ntop - 1].0) {
                                                 let mut pos = ntop.min(keep - 1);
                                                 if ntop < keep {
@@ -1104,9 +1105,8 @@ impl World {
                                                     top[pos] = top[pos - 1];
                                                     pos -= 1;
                                                 }
-                                                top[pos] = (d_sq, k, n.x, n.y);
+                                                top[pos] = (d_sq, k, nx, ny);
                                             }
-                                            true
                                         });
                                         for &(d_sq, k, x, y) in &top[..ntop] {
                                             let d = d_sq.sqrt();

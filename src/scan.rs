@@ -131,17 +131,108 @@ fn prefix_body(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, 
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn avx2_block_bits32(ptr: *const u8, va: std::arch::x86_64::__m256i, vspan: std::arch::x86_64::__m256i) -> u32 {
+    use std::arch::x86_64::*;
+    let v = _mm256_loadu_si256(ptr as *const __m256i);
+    let diff = _mm256_sub_epi8(v, va);
+    let clamped = _mm256_min_epu8(diff, vspan);
+    let ok = _mm256_cmpeq_epi8(diff, clamped);
+    _mm256_movemask_epi8(ok) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn typo_avx2(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
-    typo_body_popcnt(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
+    use std::arch::x86_64::*;
+    if b < a || lo >= hi {
+        return;
+    }
+    let span = b - a;
+    let maxd32 = maxd as u32;
+    let maxp32 = (3 * maxd) as u32;
+    let va = _mm256_set1_epi8(a as i8);
+    let vspan = _mm256_set1_epi8(span as i8);
+    let mut base = lo;
+    if !pairs.is_empty() {
+        while base + 32 <= hi {
+            let mut bits = avx2_block_bits32(lens.as_ptr().add(base), va, vspan);
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let m = masks[i];
+                if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (qp & !pairs[i]).count_ones() > maxp32 {
+                    continue;
+                }
+                out.push(i as u32);
+            }
+            base += 32;
+        }
+    } else {
+        while base + 32 <= hi {
+            let mut bits = avx2_block_bits32(lens.as_ptr().add(base), va, vspan);
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let m = masks[i];
+                if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 {
+                    continue;
+                }
+                out.push(i as u32);
+            }
+            base += 32;
+        }
+    }
+    if base < hi {
+        typo_body_popcnt(lens, masks, pairs, base, hi, a, b, qm, qp, maxd, out);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn prefix_avx2(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
-    prefix_body_popcnt(lens, masks, pairs, lo, hi, longer, qm, qp, out)
+    use std::arch::x86_64::*;
+    if longer == u8::MAX || lo >= hi {
+        return;
+    }
+    let a = longer + 1;
+    let span = u8::MAX - a;
+    let va = _mm256_set1_epi8(a as i8);
+    let vspan = _mm256_set1_epi8(span as i8);
+    let mut base = lo;
+    if !pairs.is_empty() {
+        while base + 32 <= hi {
+            let mut bits = avx2_block_bits32(lens.as_ptr().add(base), va, vspan);
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if (qm & !masks[i]).count_ones() > 1 || (qp & !pairs[i]).count_ones() > 3 {
+                    continue;
+                }
+                out.push(i as u32);
+            }
+            base += 32;
+        }
+    } else {
+        while base + 32 <= hi {
+            let mut bits = avx2_block_bits32(lens.as_ptr().add(base), va, vspan);
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if (qm & !masks[i]).count_ones() > 1 {
+                    continue;
+                }
+                out.push(i as u32);
+            }
+            base += 32;
+        }
+    }
+    if base < hi {
+        prefix_body_popcnt(lens, masks, pairs, base, hi, longer, qm, qp, out);
+    }
 }
 
 /// ARM64 NEON 16-lane length filter + hardware `cnt` popcount.
@@ -173,6 +264,7 @@ unsafe fn typo_neon(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: us
     let vspan = vdupq_n_u8(span);
     let bit_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     let vbit = vld1q_u8(bit_arr.as_ptr());
+    let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base + 16 <= hi {
         let mut bits = neon_block_bits16(lens.as_ptr().add(base), va, vspan, vbit) as u32;
@@ -180,7 +272,7 @@ unsafe fn typo_neon(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: us
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let m = masks[i];
-            if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (qp & !pairs[i]).count_ones() > maxp32 {
+            if (qm & !m).count_ones() > maxd32 || (m & !qm).count_ones() > maxd32 || (has_pairs && (qp & !pairs[i]).count_ones() > maxp32) {
                 continue;
             }
             out.push(i as u32);
@@ -206,13 +298,14 @@ unsafe fn prefix_neon(lens: &[u8], masks: &[u64], pairs: &[u64], lo: usize, hi: 
     let vspan = vdupq_n_u8(span);
     let bit_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     let vbit = vld1q_u8(bit_arr.as_ptr());
+    let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base + 16 <= hi {
         let mut bits = neon_block_bits16(lens.as_ptr().add(base), va, vspan, vbit) as u32;
         while bits != 0 {
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if (qm & !masks[i]).count_ones() > 1 || (qp & !pairs[i]).count_ones() > 3 {
+            if (qm & !masks[i]).count_ones() > 1 || (has_pairs && (qp & !pairs[i]).count_ones() > 3) {
                 continue;
             }
             out.push(i as u32);

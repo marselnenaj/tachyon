@@ -459,22 +459,30 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
 /// The entries of a set that lie around a point: cell by cell outwards until there are enough.
 fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cands: &mut Vec<u32>) {
     let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
-    let mut found = 0usize;
-    for r in 0..=15i32 {
-        for dx in -r..=r {
-            for dy in -r..=r {
-                if dx.abs() != r && dy.abs() != r {
-                    continue;
-                }
-                s.cell(cx + dx, cy + dy, |id| {
-                    if set.has(id) {
-                        cands.push(id);
-                        found += 1;
-                    }
-                });
-            }
+    let grid = s.grid_view();
+    let start = cands.len();
+    grid.cell(cx, cy, |id| {
+        if set.has(id) {
+            cands.push(id);
         }
-        if found >= 300 {
+    });
+    if cands.len() - start >= 300 {
+        return;
+    }
+    for r in 1..=15i32 {
+        // Left and right vertical columns of ring `r` are contiguous in `GridKeys` (1 binary search each).
+        let mut push = |id: u32| {
+            if set.has(id) {
+                cands.push(id);
+            }
+        };
+        grid.col_range(cx - r, cy - r, cy + r, &mut push);
+        grid.col_range(cx + r, cy - r, cy + r, &mut push);
+        for dx in (-r + 1)..r {
+            grid.cell(cx + dx, cy - r, &mut push);
+            grid.cell(cx + dx, cy + r, &mut push);
+        }
+        if cands.len() - start >= 300 {
             return;
         }
     }
@@ -498,18 +506,17 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
     }
     let scan_all = !complete && cells <= 9;
     let cap = if scan_all { 4000 } else { 1000 };
+    let grid = s.grid_view();
     let mut found = 0usize;
     for cx in x0..=x1 {
-        for cy in y0..=y1 {
-            s.cell(cx, cy, |id| {
-                if found < cap && (scan_all || set.has(id)) {
-                    cands.push(id);
-                    found += 1;
-                }
-            });
-            if found >= cap {
-                return;
+        grid.col_range(cx, y0, y1, |id| {
+            if found < cap && (scan_all || set.has(id)) {
+                cands.push(id);
+                found += 1;
             }
+        });
+        if found >= cap {
+            return;
         }
     }
 }
@@ -1253,6 +1260,7 @@ fn run(
     // ---- the entries to check: every entry of a word that is not too common; else the most important ones of
     // the rarest word and those around the centre of the map
     let (post_off, post_data) = s.post_slices();
+    let (adm_off, adm_data) = s.adm_mem_slices();
     // Every answer names or lies in every word of the query (all but one, from three words on). So it is enough
     // to start from the rarest word: the entries that carry it in their name, and the entries of the places it
     // names that carry another word of the query. When typos are tried the second rarest too, should the rarest
@@ -1284,13 +1292,13 @@ fn run(
             }
             if exp[i].place_bytes <= SMALL_PLACE {
                 for &a in &exp[i].places {
-                    s.adm_members(a, |e| cands.push(e));
+                    Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| cands.push(e));
                 }
                 continue;
             }
             set.clear();
             for &a in &exp[i].places {
-                s.adm_members(a, |e| set.add(e));
+                Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| set.add(e));
             }
             for k in (0..nt).filter(|&k| k != i && exp[k].bytes <= WALK_BYTES) {
                 walk_names(post_off, post_data, &exp[k], |e| {
@@ -1328,7 +1336,7 @@ fn run(
                 }
                 if exp[v].place_bytes <= 2 * COMMON_WALK {
                     for &t in &exp[v].places {
-                        s.adm_members(t, |e| {
+                        Shard::walk_adm_members_raw(adm_off, adm_data, t, |e| {
                             if set.has(e) {
                                 cands.push(e);
                             }
@@ -1353,7 +1361,7 @@ fn run(
                     true
                 });
                 for &a in &exp[k].places {
-                    s.adm_members(a, |e| set.add(e));
+                    Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| set.add(e));
                 }
                 if set.used < SET_MAX {
                     cands.retain(|&e| set.has(e));
@@ -1386,7 +1394,7 @@ fn run(
             }
             if exp[v].place_bytes <= 2 * COMMON_WALK {
                 for &t in &exp[v].places {
-                    s.adm_members(t, |e| {
+                    Shard::walk_adm_members_raw(adm_off, adm_data, t, |e| {
                         if set.has(e) {
                             cands.push(e);
                         }
@@ -1461,13 +1469,19 @@ fn run(
         }
     }
     // (entry numbers are ranks: the first are the most important)
-    cands.sort_unstable();
-    cands.dedup();
-    cands.truncate(MAX_CANDIDATES);
-    if !near.is_empty() {
+    if !near.is_empty() && cands.len() <= MAX_CANDIDATES {
         cands.extend_from_slice(near);
         cands.sort_unstable();
         cands.dedup();
+    } else {
+        cands.sort_unstable();
+        cands.dedup();
+        cands.truncate(MAX_CANDIDATES);
+        if !near.is_empty() {
+            cands.extend_from_slice(near);
+            cands.sort_unstable();
+            cands.dedup();
+        }
     }
     let t2 = std::time::Instant::now();
     stage::add_nanos(Stage::Gather, (t2 - t1).as_nanos() as u64);
@@ -1648,8 +1662,7 @@ fn run(
         }
         // what its kind is called (decoded at most once per class per query via bounded epoch-stamped table)
         let cid = e.class as usize;
-        let mut cls = [false; MAX_WORDS];
-        let any_cls;
+        let cls_cm: u32;
         if cid < cls_cache.stamp.len() {
             if cls_cache.stamp[cid] != cls_cache.epoch {
                 let (any, cm, cb) = score_class_words(s, e.class, nt, pchars, m, &begins);
@@ -1660,8 +1673,7 @@ fn run(
                     cls_cache.cb[cid] = cb;
                 }
             }
-            let cls_cm = cls_cache.cm[cid];
-            any_cls = cls_cm != 0;
+            cls_cm = cls_cache.cm[cid];
             if cls_cache.any[cid] != 0 {
                 by_name = true;
                 let cb = &cls_cache.cb[cid];
@@ -1669,27 +1681,22 @@ fn run(
                     if cb[i] > 0.0 {
                         best[i] = best[i].max(cb[i]);
                     }
-                    if i < 32 && cls_cm & (1 << i) != 0 {
-                        cls[i] = true;
-                    }
                 }
             }
         } else {
             let (any, cm, cb) = score_class_words(s, e.class, nt, pchars, m, &begins);
-            any_cls = cm != 0;
+            cls_cm = cm;
             if any {
                 by_name = true;
                 for i in 0..nt {
                     if cb[i] > 0.0 {
                         best[i] = best[i].max(cb[i]);
                     }
-                    if i < 32 && cm & (1 << i) != 0 {
-                        cls[i] = true;
-                    }
                 }
             }
         }
-        let kind_hit = any_cls && nums.is_empty() && cls[..nt].iter().all(|&c| c);
+        let any_cls = cls_cm != 0;
+        let kind_hit = any_cls && nums.is_empty() && (cls_cm & query_mask) == query_mask;
         // the kind and a town ("Apotheke Mödling"): words for what it is, the others where it lies (not its name)
         let named_before = name_mask;
         // (a street whose name is a number, as blocks in Japan: named by a number of the query)
@@ -1803,14 +1810,18 @@ fn run(
         if unmatched > partial.map_or(allowed, |spare| spare.min(allowed)) {
             continue;
         }
-        let unmatched_non_kind = (0..nt).filter(|&i| best[i] <= 0.0 && (i >= 32 || kind_mask & (1 << i) == 0)).count();
+        let unmatched_non_kind = if unmatched == 0 {
+            0
+        } else {
+            (0..nt).filter(|&i| best[i] <= 0.0 && (i >= 32 || kind_mask & (1 << i) == 0)).count()
+        };
         let kind_town = !kind_hit
             && any_cls
             && nums.is_empty()
             && nt >= 2
             && unmatched == 0
             && e.adm != NONE
-            && (0..nt).all(|i| cls[i] || (named_before & (1 << i) == 0 && (adm_all_exact & (1 << i) != 0)));
+            && ((cls_cm | (!named_before & adm_all_exact)) & query_mask) == query_mask;
         // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
         // strictly before the comma, a candidate street matching only post-comma words in its display name has
         // swapped street and city across the comma: never treat it as a full match (which would short-circuit typo
@@ -1852,11 +1863,10 @@ fn run(
                 let aw = text::words(s.strs().get(sid, buf), s.meta.langs);
                 !aw.is_empty() && aw.len() <= nt && aw.iter().all(|w| words.iter().any(|qw| qw == w))
             };
-            let mut alt_buf = String::new();
-            if matches_full(e.name_en, &mut alt_buf)
-                || s.lang_name(id, "de").is_some_and(|sid| matches_full(sid, &mut alt_buf))
-                || s.lang_name(id, "fr").is_some_and(|sid| matches_full(sid, &mut alt_buf))
-                || s.lang_name(id, "it").is_some_and(|sid| matches_full(sid, &mut alt_buf))
+            if matches_full(e.name_en, &mut buf)
+                || s.lang_name(id, "de").is_some_and(|sid| matches_full(sid, &mut buf))
+                || s.lang_name(id, "fr").is_some_and(|sid| matches_full(sid, &mut buf))
+                || s.lang_name(id, "it").is_some_and(|sid| matches_full(sid, &mut buf))
             {
                 for (i, b) in best.iter_mut().enumerate().take(nt) {
                     if i < 32 && alt_mask & (1 << i) != 0 {
@@ -1869,7 +1879,11 @@ fn run(
         }
         let text_avg = best[..nt].iter().sum::<f32>() / nt as f32;
         // (a missing pair of characters costs less than a missing word)
-        let missing_cost: f32 = (0..nt).filter(|&i| best[i] <= 0.0).map(|i| if is_pair[i] { 0.5 } else { 2.0 }).sum();
+        let missing_cost: f32 = if unmatched == 0 {
+            0.0
+        } else {
+            (0..nt).filter(|&i| best[i] <= 0.0).map(|i| if is_pair[i] { 0.5 } else { 2.0 }).sum()
+        };
         let name_typo = name_mask != 0 && (name_mask & !clean_name_mask) != 0;
         let mut score = 3.0 * text_avg + 1.2 * cov + 2.5 * (e.imp as f32 / 255.0) - missing_cost - 0.50 * kind_swaps as f32;
         if name_typo {
@@ -1899,7 +1913,7 @@ fn run(
             // (an object of that kind in that town, before one that only has the word in its name;
             // scaled down when only a distant county/state matches and kept below an exact full-name
             // landmark like "Central Park" or "Temple Bar")
-            let near_town = (0..nt).any(|i| !cls[i] && (adm_near_exact & (1 << i) != 0));
+            let near_town = (!cls_cm & adm_near_exact & query_mask) != 0;
             score += if near_town { 1.4 } else { 1.1 };
         }
         score += match (e.kind, e.rank >> 4) {
