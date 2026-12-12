@@ -288,6 +288,12 @@ fn build(args: &[String]) {
         }
     }
     let out = PathBuf::from(arg(args, "--out").expect("--out <dir>"));
+    // (--format 3: shards a server before format 4 can read)
+    match arg(args, "--format").as_deref() {
+        None | Some("4") => {}
+        Some("3") => tachyon::build::FORMAT.store(3, std::sync::atomic::Ordering::Relaxed),
+        Some(v) => panic!("--format {v}: 3 or 4"),
+    }
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
     let register_at = arg(args, "--register-at");

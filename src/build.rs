@@ -184,7 +184,7 @@ pub struct Stats {
 }
 
 /// The shard format a new `Builder` writes: 4, or 3 for the one before (`tachyon build --format 3`).
-pub static FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+pub static FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
 
 pub struct Builder {
     pub cc: String,
