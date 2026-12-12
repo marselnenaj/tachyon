@@ -26,6 +26,11 @@ const DUMP: &str = r#"{"type":"NominatimDumpFile","content":{"version":"0.1.0","
 "#;
 
 fn world(name: &str) -> World {
+    world_in(name, 4)
+}
+
+/// The dump built in shard format 3 or 4.
+fn world_in(name: &str, format: u8) -> World {
     let dir = std::env::temp_dir().join(format!("tachyon-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut date = String::new();
@@ -37,6 +42,7 @@ fn world(name: &str) -> World {
         dump::Event::Place(p) => {
             if builders.last().is_none_or(|b| b.cc != p.cc) {
                 let mut b = Builder::new(&p.cc, text::country_langs(&p.cc));
+                b.format = format;
                 b.countries.insert(p.cc.clone(), countries[&p.cc].clone());
                 builders.push(b);
             }
@@ -61,6 +67,57 @@ fn first(w: &World, q: &str, at: Option<(f64, f64)>) -> String {
 }
 
 const WIEN: Option<(f64, f64)> = Some((16.37, 48.21));
+
+#[test]
+fn a_shard_of_the_format_before_holds_and_answers_the_same() {
+    use tachyon::format::{Ent, Shard};
+    let (old, new) = (world_in("format-3", 3), world_in("format-4", 4));
+    assert_eq!(old.shards.len(), new.shards.len());
+    let nums = |s: &Shard, e: &Ent| {
+        let mut v = Vec::new();
+        s.nums(e, |i, n| {
+            v.push((i, n.n, n.rest.to_string(), n.x, n.y));
+            true
+        });
+        v
+    };
+    for (a, b) in old.shards.iter().zip(&new.shards) {
+        assert!(!a.v4 && b.v4);
+        assert_eq!(a.n_ents, b.n_ents);
+        for id in 0..a.n_ents {
+            // every field
+            let (x, y) = (a.ent(id), b.ent(id));
+            let names = |e: &Ent| (e.name, e.name_en, e.postcode, e.street, e.hnr, e.osm_type, e.osm_id, e.ext, e.num_off, e.nnum);
+            let hot = |e: &Ent| (e.kind, e.joined, e.class, e.adm, e.x, e.y, e.imp, e.rank, e.nw, e.nn, e.nx, e.nc);
+            assert_eq!(names(&x), names(&y), "entry {id} of {}", a.meta.cc);
+            assert_eq!(hot(&x), hot(&y), "entry {id} of {}", a.meta.cc);
+            assert_eq!(nums(a, &x), nums(b, &y));
+            // what scoring and reverse read without the cold record
+            let (mut ta, mut tb) = ([0u32; 96], [0u32; 96]);
+            let (mut ca, mut cb) = ((usize::MAX, 0, 0), (usize::MAX, 0, 0));
+            let ((ha, na), (hb, nb)) = (a.ent_tokens(id, &mut ta, &mut ca), b.ent_tokens(id, &mut tb, &mut cb));
+            assert_eq!(ta[..na], tb[..nb]);
+            assert_eq!(hot(&ha), hot(&hb));
+            assert_eq!(ha.nnum > 0, hb.nnum > 0);
+            if ha.kind == 1 {
+                assert_eq!(ha.ext, hb.ext);
+            }
+            let (mut ua, mut ub) = ([0u32; 96], [0u32; 96]);
+            assert_eq!(x.tokens(&mut ua), y.tokens(&mut ub));
+            assert_eq!(ua, ub);
+            assert_eq!(nums(a, &ha), nums(b, &b.ent_cursor(id, &mut cb)));
+        }
+    }
+    for q in ["Wien", "Mariahilfer Straße 120", "Mariahilfer 12", "Thaliastraße 40", "Apotheke", "Athens", "Ερμού", "東京タワー", "Graz"] {
+        for at in [None, WIEN] {
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+            assert_eq!(old.photon_json(&old.search(&p), "en"), new.photon_json(&new.search(&p), "en"), "{q}");
+        }
+    }
+    for (lon, lat) in [(16.37, 48.21), (16.3438, 48.1967), (15.44, 47.07), (23.73, 37.98)] {
+        assert_eq!(old.photon_json(&old.reverse(lon, lat, 5, 1.0), ""), new.photon_json(&new.reverse(lon, lat, 5, 1.0), ""));
+    }
+}
 
 #[test]
 fn finds_places_streets_and_house_numbers() {
