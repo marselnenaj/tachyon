@@ -109,6 +109,10 @@ transliterations, then the street's words) at `hot.word` bytes each, and for a s
 measures the distance to the map's centre from. The section ends with 8 zero bytes, so a field can be loaded as
 four bytes.
 
+The block tables are checked when a shard is opened; a row's two offsets are checked when it is read. A row
+of a damaged file that points outside its section reads as an entry without words, and its cold record as
+zeros.
+
 Its **cold record** is read only for the hits of an answer, and for candidates of a query with a house number
 or postcode:
 

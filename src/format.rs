@@ -1233,9 +1233,17 @@ impl Shard {
             id,
             ..Default::default()
         };
-        let total = e.nn as usize + e.nx as usize + e.nc as usize;
+        let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
         let start = base + rows * row + rd(r, o_tail, 2) as usize;
-        e.toks = &data[start..start + total * ww + 4];
+        // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
+        // the section, and such an entry has no words)
+        e.toks = match data.get(start..start + total * ww + 4) {
+            Some(t) => t,
+            None => {
+                (e.nw, e.nn, e.nx, e.nc, total) = (0, 0, 0, 0, 0);
+                &r[..4]
+            }
+        };
         // (a street's extent is behind its words: scoring measures the distance to the map's centre from it)
         if flags & F_EXT != 0 && e.kind == 1 {
             let mut p = start + total * ww;
@@ -1272,8 +1280,9 @@ impl Shard {
                 2 => b'W',
                 3 => b'R',
                 _ => {
+                    // (past the section's end in a damaged file: `get` reads zeros there, and so does this)
                     p += 1;
-                    b[p - 1]
+                    b.get(p - 1).copied().unwrap_or(0)
                 }
             };
         }
