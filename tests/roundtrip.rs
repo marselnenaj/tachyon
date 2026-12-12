@@ -26,6 +26,11 @@ const DUMP: &str = r#"{"type":"NominatimDumpFile","content":{"version":"0.1.0","
 "#;
 
 fn world(name: &str) -> World {
+    world_in(name, 4)
+}
+
+/// The dump built in shard format 3 or 4.
+fn world_in(name: &str, format: u8) -> World {
     let dir = std::env::temp_dir().join(format!("tachyon-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut date = String::new();
@@ -37,6 +42,7 @@ fn world(name: &str) -> World {
         dump::Event::Place(p) => {
             if builders.last().is_none_or(|b| b.cc != p.cc) {
                 let mut b = Builder::new(&p.cc, text::country_langs(&p.cc));
+                b.format = format;
                 b.countries.insert(p.cc.clone(), countries[&p.cc].clone());
                 builders.push(b);
             }
@@ -61,6 +67,101 @@ fn first(w: &World, q: &str, at: Option<(f64, f64)>) -> String {
 }
 
 const WIEN: Option<(f64, f64)> = Some((16.37, 48.21));
+
+#[test]
+fn a_shard_of_the_format_before_holds_and_answers_the_same() {
+    use tachyon::format::{Ent, Shard};
+    let (old, new) = (world_in("format-3", 3), world_in("format-4", 4));
+    assert_eq!(old.shards.len(), new.shards.len());
+    let nums = |s: &Shard, e: &Ent| {
+        let mut v = Vec::new();
+        s.nums(e, |i, n| {
+            v.push((i, n.n, n.rest.to_string(), n.x, n.y));
+            true
+        });
+        v
+    };
+    for (a, b) in old.shards.iter().zip(&new.shards) {
+        assert!(!a.v4 && b.v4);
+        assert_eq!(a.n_ents, b.n_ents);
+        for id in 0..a.n_ents {
+            // every field
+            let (x, y) = (a.ent(id), b.ent(id));
+            let names = |e: &Ent| (e.name, e.name_en, e.postcode, e.street, e.hnr, e.osm_type, e.osm_id, e.ext, e.num_off, e.nnum);
+            let hot = |e: &Ent| (e.kind, e.joined, e.class, e.adm, e.x, e.y, e.imp, e.rank, e.nw, e.nn, e.nx, e.nc);
+            assert_eq!(names(&x), names(&y), "entry {id} of {}", a.meta.cc);
+            assert_eq!(hot(&x), hot(&y), "entry {id} of {}", a.meta.cc);
+            assert_eq!(nums(a, &x), nums(b, &y));
+            // what scoring and reverse read without the cold record
+            let (mut ta, mut tb) = ([0u32; 96], [0u32; 96]);
+            let (mut ca, mut cb) = ((usize::MAX, 0, 0), (usize::MAX, 0, 0));
+            let ((ha, na), (hb, nb)) = (a.ent_tokens(id, &mut ta, &mut ca), b.ent_tokens(id, &mut tb, &mut cb));
+            assert_eq!(ta[..na], tb[..nb]);
+            assert_eq!(hot(&ha), hot(&hb));
+            assert_eq!(ha.nnum > 0, hb.nnum > 0);
+            if ha.kind == 1 {
+                assert_eq!(ha.ext, hb.ext);
+            }
+            let (mut ua, mut ub) = ([0u32; 96], [0u32; 96]);
+            assert_eq!(x.tokens(&mut ua), y.tokens(&mut ub));
+            assert_eq!(ua, ub);
+            assert_eq!(nums(a, &ha), nums(b, &b.ent_cursor(id, &mut cb)));
+        }
+    }
+    for q in ["Wien", "Mariahilfer Straße 120", "Mariahilfer 12", "Thaliastraße 40", "Apotheke", "Athens", "Ερμού", "東京タワー", "Graz"] {
+        for at in [None, WIEN] {
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+            assert_eq!(old.photon_json(&old.search(&p), "en"), new.photon_json(&new.search(&p), "en"), "{q}");
+        }
+    }
+    for (lon, lat) in [(16.37, 48.21), (16.3438, 48.1967), (15.44, 47.07), (23.73, 37.98)] {
+        assert_eq!(old.photon_json(&old.reverse(lon, lat, 5, 1.0), ""), new.photon_json(&new.reverse(lon, lat, 5, 1.0), ""));
+    }
+}
+
+/// A file damaged on disk: the two offsets at the end of a hot row (its words, its cold record) point outside
+/// their sections. The shard still opens; reading such an entry and asking questions must not panic.
+#[test]
+fn a_damaged_hot_row_reads_as_an_entry_without_words() {
+    use tachyon::format::Sec;
+    let good = world_in("damaged-src", 4);
+    let src = std::env::temp_dir().join(format!("tachyon-test-{}-damaged-src", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-damaged", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for s in &good.shards {
+        let name = format!("{}.idx", s.meta.cc);
+        let mut f = std::fs::read(src.join(&name)).unwrap();
+        // the directory: after the magic and the number of sections, (id, offset, length) a section
+        let word = |f: &[u8], at: usize| u64::from_le_bytes(f[at..at + 8].try_into().unwrap()) as usize;
+        let hot = (0..word(&f, 8)).map(|k| 16 + 24 * k).find(|&at| word(&f, at) == Sec::EntHot as usize).map(|at| word(&f, at + 8)).unwrap();
+        // (the first block's rows begin the section)
+        let row = s.meta.hot.row();
+        for i in 0..(s.n_ents as usize).min(16) {
+            let end = hot + (i + 1) * row;
+            f[end - 4..end].fill(0xff);
+        }
+        std::fs::write(dir.join(&name), f).unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    assert_eq!(w.shards.len(), good.shards.len());
+    for s in &w.shards {
+        for id in 0..s.n_ents.min(16) {
+            let (e, mut toks, mut cur) = (s.ent(id), [0u32; 96], (usize::MAX, 0, 0));
+            assert_eq!(e.tokens(&mut toks), 0, "entry {id} of {}", s.meta.cc);
+            assert_eq!(s.ent_tokens(id, &mut toks, &mut cur).1, 0);
+            s.nums(&e, |_, _| true);
+        }
+    }
+    for q in ["Wien", "Mariahilfer Straße 120", "Thaliastraße 40", "Apotheke", "Athens", "東京タワー"] {
+        for at in [None, WIEN] {
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
+            w.photon_json(&w.search(&p), "en");
+        }
+    }
+    for (lon, lat) in [(16.37, 48.21), (16.3438, 48.1967), (23.73, 37.98)] {
+        w.photon_json(&w.reverse(lon, lat, 5, 1.0), "");
+    }
+}
 
 #[test]
 fn finds_places_streets_and_house_numbers() {

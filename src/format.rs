@@ -10,7 +10,9 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub const MAGIC: &[u8; 8] = b"TACHYON\x03";
+pub const MAGIC: &[u8; 8] = b"TACHYON\x04";
+/// The format before: every entry one varint record (`EntData`). Still read.
+pub const MAGIC_V3: &[u8; 8] = b"TACHYON\x03";
 /// Legacy v3 shard magic accepted on read.
 pub const MAGIC_LEGACY: &[u8; 8] = b"ORTOLAN\x03";
 pub const NONE: u32 = u32::MAX;
@@ -18,6 +20,8 @@ pub const NONE: u32 = u32::MAX;
 pub const FC_BLOCK: usize = 16;
 /// Entry records are addressed in blocks of this many.
 pub const ENT_BLOCK: usize = 8;
+/// Hot rows and cold records (v4) are addressed in blocks of this many.
+pub const HOT_BLOCK: usize = 16;
 /// Coordinates are kept in units of 1e-5 degrees (about a metre).
 pub const UNIT: f64 = 1e5;
 /// The grid's cells are this many units wide: 0.01 degrees, about a kilometre.
@@ -65,8 +69,37 @@ pub enum Sec {
     AdmLangNames,
     NumOsmOff,
     NumOsmData,
+    EntHot,
+    EntHotOff,
+    EntCold,
+    EntColdOff,
 }
-const N_SEC: usize = 35;
+const N_SEC: usize = 39;
+
+/// How many bytes a hot row (v4) gives each field whose width depends on the shard; 0 in a v3 shard.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hot {
+    pub class: u8,
+    pub adm: u8,
+    pub x: u8,
+    pub y: u8,
+    pub word: u8,
+}
+impl Hot {
+    /// The fixed part of a row: flags, importance, rank, the four word counts.
+    pub const FIXED: usize = 7;
+    /// After the fields: where the entry's words begin behind its block's rows, and its cold record in the
+    /// block's (a `u16` each, in bytes).
+    pub const TAIL: usize = 4;
+    pub fn row(&self) -> usize {
+        Hot::FIXED + self.class as usize + self.adm as usize + self.x as usize + self.y as usize + Hot::TAIL
+    }
+    /// The fewest bytes that hold `max`.
+    pub fn width(max: u64) -> u8 {
+        assert!(max <= u32::MAX as u64, "a hot field over 32 bits");
+        (1 + (max >= 1 << 8) as u8) + (max >= 1 << 16) as u8 + (max >= 1 << 24) as u8
+    }
+}
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Meta {
@@ -86,6 +119,9 @@ pub struct Meta {
     pub origin: [i32; 2],
     /// country code -> its name, and its names by language
     pub countries: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// the field widths of the hot rows (v4)
+    #[serde(default)]
+    pub hot: Hot,
 }
 
 /* ------------------------------------------------------------------------------------------------ varints */
@@ -191,6 +227,7 @@ pub struct Writer {
     pos: u64,
     table: Vec<(u32, u64, u64)>,
     open: Option<(u32, u64)>,
+    magic: &'static [u8; 8],
 }
 const HEADER: u64 = 16 + (N_SEC as u64) * 24;
 
@@ -277,7 +314,12 @@ impl Writer {
     pub fn create(path: &Path) -> io::Result<Writer> {
         let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
         w.write_all(&vec![0u8; HEADER as usize])?;
-        Ok(Writer { w, pos: HEADER, table: Vec::new(), open: None })
+        Ok(Writer { w, pos: HEADER, table: Vec::new(), open: None, magic: MAGIC })
+    }
+    /// For a shard in the format before (`EntData`, `EntBlocks`).
+    pub fn v3(mut self) -> Writer {
+        self.magic = MAGIC_V3;
+        self
     }
     /// Writes `s` as if its sections had been written here directly.
     pub fn append(&mut self, s: Sections) -> io::Result<()> {
@@ -294,7 +336,7 @@ impl Writer {
         let mut f = self.w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         let mut head = Vec::with_capacity(HEADER as usize);
-        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(self.magic);
         head.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
         for (id, off, len) in &self.table {
             head.extend_from_slice(&(*id as u64).to_le_bytes());
@@ -646,8 +688,37 @@ pub struct Ent<'a> {
     /// words of the street a named object stands on
     pub nc: u8,
     toks: &'a [u8],
+    /// bytes a word number takes in `toks` (v4), 0 for varints (v3)
+    tw: u8,
+    flags: u8,
+    /// whether the fields of the cold record are filled (always in v3)
+    cold: bool,
+    /// where its cold record begins in its block (v4)
+    cold_rel: u16,
+    id: u32,
+    /// where its house numbers begin; with `nnum` only right once the cold record is read (`Shard::ent_cold`),
+    /// before that `nnum` says only whether there are any
     pub num_off: u64,
     pub nnum: u32,
+}
+/// An extent of a v4 shard around the point (`x`, `y`): how far west, with a bit that says whether north, east
+/// and south follow (a point's extent is one byte).
+#[inline]
+fn get_ext(b: &[u8], p: &mut usize, x: i32, y: i32) -> [i32; 4] {
+    let v = get(b, p);
+    let w = x - (v >> 1) as i32;
+    let (mut n, mut ea, mut s) = (y, x, y);
+    if v & 1 != 0 {
+        n += get(b, p) as i32;
+        ea += get(b, p) as i32;
+        s -= get(b, p) as i32;
+    }
+    [w, n, ea, s]
+}
+/// `w` bytes at `at` as a number (little-endian, 1 to 4 bytes; four bytes must be readable).
+#[inline(always)]
+fn rd(b: &[u8], at: usize, w: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) & (u32::MAX >> (32 - 8 * w as u32))
 }
 /// What an entry is as part of an address (Photon's `type`).
 pub const ATYPE: [&str; 9] = ["house", "street", "locality", "district", "city", "county", "state", "country", "other"];
@@ -677,6 +748,13 @@ impl Ent<'_> {
     #[inline]
     pub fn tokens(&self, out: &mut [u32; 96]) -> usize {
         let n = (self.nn as usize + self.nx as usize + self.nc as usize).min(96);
+        if self.tw != 0 {
+            let w = self.tw as usize;
+            for (k, slot) in out.iter_mut().take(n).enumerate() {
+                *slot = rd(self.toks, k * w, w);
+            }
+            return n;
+        }
         let mut p = 0;
         for slot in out.iter_mut().take(n) {
             *slot = get(self.toks, &mut p) as u32;
@@ -760,13 +838,19 @@ pub struct Shard {
     pub meta: Meta,
     pub n_ents: u32,
     pub n_words: u32,
+    /// entries as hot rows and cold records (`TACHYON\x04`), not as one record each
+    pub v4: bool,
+    /// a hot row: the field widths, where `adm`, `x`, `y` and the tail begin, and its length
+    hot: [usize; 9],
     /// the file it was opened from: path, inode, size, modification time (seconds and nanoseconds)
     pub ident: (std::path::PathBuf, u64, u64, i64, i64),
 }
 
 /// The sections every question touches: the dictionary and its masks, pairs and lengths, where postings and
 /// entries begin, the place words, the grid's keys and the prefix keys (warm start, level 0).
-pub const LEVEL0: [Sec; 18] = [
+pub const LEVEL0: [Sec; 20] = [
+    Sec::EntHotOff,
+    Sec::EntColdOff,
     Sec::Meta,
     Sec::DictBlocks,
     Sec::DictData,
@@ -787,9 +871,11 @@ pub const LEVEL0: [Sec; 18] = [
     Sec::WordBloom,
 ];
 /// The rest: postings, entries, strings, house numbers, places, the grid, street lines, translated names, house OSM IDs (level 1).
-pub const LEVEL1: [Sec; 16] = [
+pub const LEVEL1: [Sec; 18] = [
     Sec::PostData,
     Sec::EntData,
+    Sec::EntHot,
+    Sec::EntCold,
     Sec::StrBlocks,
     Sec::StrData,
     Sec::AdmData,
@@ -824,9 +910,10 @@ impl Shard {
             (path.to_path_buf(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
         };
         let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: {e}", path.display()))?;
-        if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_LEGACY) {
+        if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_V3 && &map[..8] != MAGIC_LEGACY) {
             return Err(format!("{}: not a shard of this version", path.display()));
         }
+        let v4 = &map[..8] == MAGIC;
         let n = u64::from_le_bytes(map[8..16].try_into().unwrap()) as usize;
         if n > 256 || map.len() < 16 + n * 24 {
             return Err(format!("{}: truncated section table", path.display()));
@@ -869,6 +956,8 @@ impl Shard {
             Sec::LangNames,
             Sec::AdmLangNames,
             Sec::NumOsmOff,
+            Sec::EntHotOff,
+            Sec::EntColdOff,
         ] {
             let (off, len) = sec[s as usize];
             if off % 8 != 0 || len % 8 != 0 {
@@ -882,7 +971,14 @@ impl Shard {
         let (o, l) = sec[Sec::Meta as usize];
         let meta: Meta = serde_json::from_slice(&map[o..o + l]).map_err(|e| format!("{}: {e}", path.display()))?;
         let (n_ents, n_words) = (meta.entries as u32, meta.words as u32);
-        let shard = Shard { map, sec, meta, n_ents, n_words, ident };
+        let h = meta.hot;
+        if v4 && [h.class, h.adm, h.x, h.y, h.word].iter().any(|w| !(1..=4).contains(w)) {
+            return Err(format!("{}: hot row field widths out of range ({h:?})", path.display()));
+        }
+        let (wc, wa, wx, wy) = (h.class as usize, h.adm as usize, h.x as usize, h.y as usize);
+        let o_adm = Hot::FIXED + wc;
+        let hot = [wc, wa, wx, wy, h.word as usize, o_adm, o_adm + wa, o_adm + wa + wx, h.row()];
+        let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident };
         shard.validate_tables(path)?;
         Ok(shard)
     }
@@ -923,18 +1019,35 @@ impl Shard {
         check_u32("DictBlocks", Sec::DictBlocks, Sec::DictData, 0)?;
         let n_grid = cast::<u32>(self.s(Sec::GridKeys)).len();
         check_u32("GridOff", Sec::GridOff, Sec::GridData, if n_grid > 0 { n_grid + 1 } else { 0 })?;
-        let ent_blocks: &[u64] = cast(self.s(Sec::EntBlocks));
-        let need_blocks = ne.div_ceil(ENT_BLOCK);
-        let ent_len = self.s(Sec::EntData).len() as u64;
-        if ent_blocks.len() < need_blocks {
-            return Err(format!("{}: EntBlocks truncated ({} < {need_blocks})", path.display(), ent_blocks.len()));
-        }
-        let mut prev_eb = 0u64;
-        for &v in ent_blocks {
-            if v < prev_eb || v > ent_len {
-                return Err(format!("{}: EntBlocks offset out of bounds ({v} > {ent_len})", path.display()));
+        let check_u64 = |name: &str, off_sec: Sec, data_sec: Sec, need: usize, tail: u64| -> Result<(), String> {
+            let offs: &[u64] = cast(self.s(off_sec));
+            let dlen = self.s(data_sec).len() as u64;
+            if offs.len() < need {
+                return Err(format!("{}: {name} truncated ({} < {need})", path.display(), offs.len()));
             }
-            prev_eb = v;
+            let mut prev = 0u64;
+            for &v in offs {
+                if v < prev || v.checked_add(tail).is_none_or(|end| end > dlen) {
+                    return Err(format!("{}: {name} offset out of bounds ({v} > {dlen})", path.display()));
+                }
+                prev = v;
+            }
+            Ok(())
+        };
+        if self.v4 {
+            let need = ne.div_ceil(HOT_BLOCK);
+            check_u64("EntHotOff", Sec::EntHotOff, Sec::EntHot, need, 0)?;
+            check_u64("EntColdOff", Sec::EntColdOff, Sec::EntCold, need, 0)?;
+            // (every block's rows lie inside the section, with four more bytes for the last field's load)
+            let hot_len = self.s(Sec::EntHot).len();
+            for (blk, &at) in cast::<u64>(self.s(Sec::EntHotOff)).iter().take(need).enumerate() {
+                let rows = (ne - blk * HOT_BLOCK).min(HOT_BLOCK);
+                if at as usize + rows * self.hot[8] + 4 > hot_len {
+                    return Err(format!("{}: EntHot truncated in block {blk}", path.display()));
+                }
+            }
+        } else {
+            check_u64("EntBlocks", Sec::EntBlocks, Sec::EntData, ne.div_ceil(ENT_BLOCK), 0)?;
         }
         let geom_len = self.s(Sec::GeomData).len();
         for &entry in cast::<u64>(self.s(Sec::GeomOff)) {
@@ -1055,24 +1168,165 @@ impl Shard {
         let left = if b.is_empty() { 0 } else { get(b, &mut pos) as u32 };
         Postings { b, pos, left, last: 0 }
     }
+    /// Entry `id` with every field.
     pub fn ent(&self, id: u32) -> Ent<'_> {
+        if self.v4 {
+            let mut e = self.ent_hot(id, None).0;
+            self.ent_cold(&mut e);
+            return e;
+        }
         let mut cur = (usize::MAX, 0, 0);
         self.ent_raw(id, None, &mut cur).0
     }
-    /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell).
+    /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell). In a v4 shard
+    /// only the hot fields (kind, class, place, point, importance, rank, word counts, a street's extent, and
+    /// whether it has house numbers): `ent_cold` reads the others (`nums` does so itself).
     #[inline]
     pub fn ent_cursor(&self, id: u32, cursor: &mut (usize, usize, usize)) -> Ent<'_> {
+        if self.v4 {
+            return self.ent_hot(id, None).0;
+        }
         self.ent_raw(id, None, cursor).0
     }
     /// Decodes entry `id` and its tokens in one pass, advancing `cursor` (`(block, entry_in_block, byte_off)`)
-    /// when called on ascending `id`s so consecutive entries of one `ENT_BLOCK` are walked once.
+    /// when called on ascending `id`s so consecutive entries of one `ENT_BLOCK` are walked once. In a v4 shard
+    /// only the hot fields, as `ent_cursor`.
     pub fn ent_tokens(&self, id: u32, toks: &mut [u32; 96], cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
+        if self.v4 {
+            return self.ent_hot(id, Some(toks));
+        }
         self.ent_raw(id, Some(toks), cursor)
+    }
+    /// A v4 entry's hot row and its words: found by position, every field one load.
+    #[inline]
+    fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'_>, usize) {
+        let [wc, wa, wx, wy, ww, o_adm, o_x, o_y, row] = self.hot;
+        let offs: &[u64] = cast(self.s(Sec::EntHotOff));
+        let data = self.s(Sec::EntHot);
+        let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
+        let base = offs[blk] as usize;
+        let rows = (self.n_ents as usize - blk * HOT_BLOCK).min(HOT_BLOCK);
+        let r = &data[base + idx * row..base + idx * row + row + 4];
+        let flags = r[0];
+        let o_tail = o_y + wy;
+        let mut e = Ent {
+            kind: flags & 3,
+            joined: flags & F_JOINED != 0,
+            imp: r[1],
+            rank: r[2],
+            nw: r[3],
+            nn: r[4],
+            nx: r[5],
+            nc: r[6],
+            class: rd(r, Hot::FIXED, wc),
+            adm: rd(r, o_adm, wa).wrapping_sub(1),
+            x: rd(r, o_x, wx) as i32 + self.meta.origin[0],
+            y: rd(r, o_y, wy) as i32 + self.meta.origin[1],
+            name_en: NONE,
+            postcode: NONE,
+            street: NONE,
+            hnr: NONE,
+            nnum: u32::from(flags & F_NUM != 0),
+            tw: ww as u8,
+            flags,
+            cold_rel: rd(r, o_tail + 2, 2) as u16,
+            id,
+            ..Default::default()
+        };
+        let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
+        let start = base + rows * row + rd(r, o_tail, 2) as usize;
+        // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
+        // the section, and such an entry has no words)
+        e.toks = match data.get(start..start + total * ww + 4) {
+            Some(t) => t,
+            None => {
+                (e.nw, e.nn, e.nx, e.nc, total) = (0, 0, 0, 0, 0);
+                &r[..4]
+            }
+        };
+        // (a street's extent is behind its words: scoring measures the distance to the map's centre from it)
+        if flags & F_EXT != 0 && e.kind == 1 {
+            let mut p = start + total * ww;
+            e.ext = Some(get_ext(data, &mut p, e.x, e.y));
+        }
+        let mut ntok = 0;
+        if let Some(out) = out_toks {
+            ntok = total.min(96);
+            for (k, slot) in out.iter_mut().take(ntok).enumerate() {
+                *slot = rd(e.toks, k * ww, ww);
+            }
+        }
+        (e, ntok)
+    }
+    /// Fills the fields of the cold record (names, postcode, OSM id, the extent of what is not a street, address,
+    /// house numbers) into an entry that has only its hot row. Nothing to do in a v3 shard, or a second time.
+    #[inline]
+    pub fn ent_cold(&self, e: &mut Ent<'_>) {
+        if e.cold || !self.v4 {
+            return;
+        }
+        e.cold = true;
+        let offs: &[u64] = cast(self.s(Sec::EntColdOff));
+        let b = self.s(Sec::EntCold);
+        let mut p = offs[e.id as usize / HOT_BLOCK] as usize + e.cold_rel as usize;
+        let flags = e.flags;
+        e.name = get(b, &mut p) as u32;
+        e.postcode = (get(b, &mut p) as u32).wrapping_sub(1);
+        if flags & F_OSM != 0 {
+            let v = get(b, &mut p);
+            e.osm_id = v >> 2;
+            e.osm_type = match v & 3 {
+                1 => b'N',
+                2 => b'W',
+                3 => b'R',
+                _ => {
+                    // (past the section's end in a damaged file: `get` reads zeros there, and so does this)
+                    p += 1;
+                    b.get(p - 1).copied().unwrap_or(0)
+                }
+            };
+        }
+        if flags & F_EXT != 0 && e.kind != 1 {
+            e.ext = Some(get_ext(b, &mut p, e.x, e.y));
+        }
+        if flags & F_EN != 0 {
+            e.name_en = get(b, &mut p) as u32;
+        }
+        if flags & F_ADDR != 0 {
+            e.street = (get(b, &mut p) as u32).wrapping_sub(1);
+            e.hnr = (get(b, &mut p) as u32).wrapping_sub(1);
+        }
+        if flags & F_NUM != 0 {
+            e.num_off = get(b, &mut p);
+            e.nnum = get(b, &mut p) as u32;
+        }
     }
     /// Two-stage software prefetch for ascending candidate scoring: warms `EntBlocks` for `far_id` and
     /// `EntData` for `near_id` into L1 so random accesses across large shards overlap DRAM latency.
     #[inline(always)]
     pub fn prefetch_ent(&self, near_id: u32, far_id: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if self.v4 {
+            // (the row, and where the block's words begin)
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let offs: &[u64] = cast(self.s(Sec::EntHotOff));
+            let data = self.s(Sec::EntHot);
+            let row = self.hot[8];
+            let fblk = far_id as usize / HOT_BLOCK;
+            if fblk < offs.len() {
+                unsafe { _mm_prefetch(offs.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
+            }
+            let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
+            if nblk < offs.len() {
+                let base = offs[nblk] as usize;
+                let (at, words) = (base + idx * row, base + HOT_BLOCK * row);
+                if words + 64 < data.len() {
+                    unsafe { _mm_prefetch(data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
+                    unsafe { _mm_prefetch(data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
+                }
+            }
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
@@ -1121,7 +1375,7 @@ impl Shard {
         let b = data;
         let flags = b[p];
         p += 1;
-        let mut e = Ent { kind: flags & 3, joined: flags & F_JOINED != 0, ..Default::default() };
+        let mut e = Ent { kind: flags & 3, joined: flags & F_JOINED != 0, flags, cold: true, id, ..Default::default() };
         e.class = get(b, &mut p) as u32;
         e.name = get(b, &mut p) as u32;
         e.adm = (get(b, &mut p) as u32).wrapping_sub(1);
@@ -1205,6 +1459,10 @@ impl Shard {
         if e.nnum == 0 {
             return;
         }
+        // (an entry with only its hot row: where its numbers are is in the cold record)
+        let mut full = *e;
+        self.ent_cold(&mut full);
+        let e = &full;
         let b = &self.s(Sec::NumData)[e.num_off as usize..];
         let mut p = 0;
         let (mut n, mut x, mut y) = (0u32, e.x, e.y);
@@ -1492,6 +1750,16 @@ mod tests {
         let (mut p, mut q) = (at, at);
         let (v, w) = (get(b, &mut p), get_slow(b, &mut q));
         assert_eq!((v, p), (w, q), "at {at} of {b:?}");
+    }
+
+    #[test]
+    fn a_hot_field_gets_the_bytes_its_largest_value_needs() {
+        for (max, w) in [(0, 1), (255, 1), (256, 2), (65_535, 2), (65_536, 3), (16_777_215, 3), (16_777_216, 4), (u32::MAX as u64, 4)] {
+            assert_eq!(Hot::width(max), w, "{max}");
+        }
+        let b = [0x11, 0x22, 0x33, 0x44, 0x55];
+        assert_eq!([rd(&b, 0, 1), rd(&b, 0, 2), rd(&b, 1, 3), rd(&b, 1, 4)], [0x11, 0x2211, 0x44_3322, 0x5544_3322]);
+        assert_eq!(Hot { class: 2, adm: 2, x: 3, y: 3, word: 3 }.row(), 21);
     }
 
     #[test]

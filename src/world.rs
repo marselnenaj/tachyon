@@ -882,7 +882,9 @@ impl World {
             let mut cur = (usize::MAX, 0usize, 0usize);
             s.cell(e.x.div_euclid(CELL), e.y.div_euclid(CELL), |id| {
                 if found.is_none() {
-                    let c = s.ent_cursor(id, &mut cur);
+                    // (v4: the OSM id is in the cold record)
+                    let mut c = s.ent_cursor(id, &mut cur);
+                    s.ent_cold(&mut c);
                     if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
                         found = Some((id, c.x, c.y));
                     }

@@ -1494,7 +1494,7 @@ fn run(
         if ci + 4 < ncands {
             s.prefetch_ent(cands[ci + 4], cands[(ci + 12).min(ncands - 1)]);
         }
-        let (e, n) = s.ent_tokens(id, &mut toks, &mut cursor);
+        let (mut e, n) = s.ent_tokens(id, &mut toks, &mut cursor);
         // Apply Photon filter before token/adm/house scoring so excluded layers and tags never crowd out
         // matching hits or waste scoring work.
         let (mut entry_ok, mut cc_ok) = (true, true);
@@ -1809,6 +1809,8 @@ fn run(
             && unmatched == 0
             && !full_exact
         {
+            // (v4: the names are in the cold record)
+            s.ent_cold(&mut e);
             let matches_full = |sid: u32, buf: &mut String| -> bool {
                 if sid == NONE || sid == e.name {
                     return false;
@@ -1884,6 +1886,10 @@ fn run(
         // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
         // same first two digits)
         let (mut area_named, mut in_area) = (false, false);
+        // (v4: postcode, house number and house numbers are in the cold record, read only for a query with numbers)
+        if !nums.is_empty() {
+            s.ent_cold(&mut e);
+        }
         // (a postcode is normalised once a query, however many candidates share it)
         let postcode: &str = if e.postcode != NONE && !nums.is_empty() {
             postcodes.entry(e.postcode).or_insert_with(|| norm_num(s.strs().get(e.postcode, &mut buf)))
@@ -2064,6 +2070,7 @@ fn run(
                 score += 3.0 + 3.0 / (1.0 + km as f32 / kind_scale);
             }
         }
+        // (v4: the name is in the cold record; the few hits that are looked at below read it then)
         hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, e.name, e.kind));
     }
     stage::add(Stage::Score, t2);
@@ -2102,6 +2109,7 @@ fn run(
     let mut kept: Vec<(u32, u32, i32, i32, u8)> = Vec::new();
     let mut push_dedup = |slice: &[(Hit, u32, u8)]| {
         for &(h, name, kind) in slice {
+            let name = if s.v4 { s.ent(h.ent).name } else { name };
             let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
             if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
                 continue;

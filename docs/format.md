@@ -8,7 +8,7 @@ takes milliseconds, and the operating system keeps in memory only the pages sear
 
 ```text
 +-------------------------------------------------------------------+
-| Header: magic "TACHYON\x03" (8 B) | n_sections (u64) | directory  |
+| Header: magic "TACHYON\x04" (8 B) | n_sections (u64) | directory  |
 |   Each directory entry: section id (u64), offset (u64), len (u64) |
 +-------------------------------------------------------------------+
 | Hot routing sections (kept in RAM):                               |
@@ -23,19 +23,22 @@ takes milliseconds, and the operating system keeps in memory only the pages sear
 |   Place members, Classes, Grid (0.01 deg cells)                   |
 +-------------------------------------------------------------------+
 | Payload sections (read only for surviving candidates):            |
-|   Entries + Entry blocks, House numbers, Street lines (reverse),  |
-|   Translated names, Strings (front-coded)                         |
+|   Entry hot rows + cold records, House numbers, Street lines      |
+|   (reverse), Translated names, Strings (front-coded)              |
 +-------------------------------------------------------------------+
 ```
 
 All numbers are little-endian. Every section starts on an 8-byte boundary. `Shard::open` validates section bounds, metadata lengths, and every offset table before a shard is accepted for serving.
+
+Shards of the format before (`TACHYON\x03`, entries as one varint record each) are still read, and
+`tachyon build --format 3` still writes them for servers older than format 4.
 
 ## How one query walks a shard
 
 1. **Shard routing (`World::guess`):** Each country shard checks its compact `WordBloom` (and `Coverage` bitmap when a map view is given) in RAM so irrelevant countries never page their dictionaries from disk.
 2. **Word expansion (`Words`, `Word masks`, `Word pairs`, `Word lengths`):** Exact and prefix lookups binary-search the front-coded `Words` blocks. When typos are needed, SIMD (AVX2 + POPCNT) filters candidate dictionary words by length, 64-bit letter mask and 64-bit letter-pair mask before any edit distance runs.
 3. **Candidate gathering (`Postings`, `Place members`, `Grid`):** Search starts from the rarest query word (and nearby grid cells when a map view is given). Because every list is stored in entry-rank order, capped walks naturally see the highest-importance candidates first.
-4. **Scoring (`Entries`, `Places`, `House numbers`):** Each candidate entry is decoded by varint word IDs without touching display strings. Town/district/state tokens are checked via its shared `Places` tuple, and house numbers are scanned linearly in a few bytes per street.
+4. **Scoring (`Entry hot rows`, `Places`, `House numbers`):** Each candidate's fixed-width row and word numbers are found by position and read without touching its cold record or display strings. Town/district/state tokens are checked via its shared `Places` tuple, and house numbers are scanned linearly in a few bytes per street.
 5. **Formatting (`Strings`, `Translated names`):** Only the top `limit` winners decode their display strings and optional language-specific names into GeoJSON.
 
 ## Encodings used throughout
@@ -59,8 +62,10 @@ All numbers are little-endian. Every section starts on an 8-byte boundary. `Shar
 | Word lengths | per word, its length in characters | 1 byte a word |
 | Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order | count, then the gaps between entry numbers as varints |
 | Posting offsets | where each word's list begins | 4 bytes a word |
-| Entries | one record per place, street or named object, in rank order | varints, see below |
-| Entry blocks | the offset of every 8th entry | 8 bytes a block |
+| Entry hot rows | per place, street or named object, in rank order: what scoring, reverse and routing read | fixed-width rows in blocks of 16, each block followed by its entries' word numbers, see below |
+| Entry hot offsets | where each block of 16 rows begins | 8 bytes a block |
+| Entry cold records | per entry, what only an answer shows | varints, see below |
+| Entry cold offsets | where each block's cold records begin | 8 bytes a block |
 | Places | the (town, district, county, state, country, locality) tuples entries lie in, each once, with the words of the town, district and locality (near) and of the county, state and country (far) | varints |
 | Place words | which place tuples a word names | sorted pairs of 4 + 4 bytes |
 | Place members | per place tuple, the entries that lie in it, in rank order | offsets, gaps as varints |
@@ -82,21 +87,47 @@ Entries are numbered by rank: importance first, places before streets before obj
 and every grid cell is in entry order, the first entries of any list are its most important ones, and a search
 that cannot look at everything looks at the best first.
 
-| Field | Size |
+An entry is split in two. Its **hot row** has what every candidate is judged by, at a fixed place: entry `i` is
+row `i % 16` of block `i / 16`, so nothing is walked or decoded to find it. The fields whose size depends on the
+shard (a small country needs fewer bytes for a coordinate than the United States) take the width `Meta` gives
+under `hot`.
+
+| Hot row field | Size |
 | --- | --- |
-| length of the record | varint |
 | flags: kind (place, street, object), has extent, has house numbers, has an OpenStreetMap id, has an English name, has an address of its own, joined name | 1 byte |
-| class, name, place tuple, postcode | 4 varints |
-| x, y | 2 varints |
 | importance | 1 byte |
 | address type and place size | 1 byte |
-| OpenStreetMap type and id | 1 byte + varint, optional |
-| extent: distances from the point to the west, north, east and south edge | 4 varints, optional |
+| counts: display words, name words, extra words, street words | 4 bytes |
+| class | `hot.class` bytes |
+| place tuple (plus one, 0 for none) | `hot.adm` bytes |
+| x, y | `hot.x` and `hot.y` bytes |
+| where its words begin behind the block's rows, in bytes | 2 bytes |
+| where its cold record begins in the block's cold records, in bytes | 2 bytes |
+
+Behind a block's rows come, per entry, its word numbers (names, then extras: joined and split forms,
+transliterations, then the street's words) at `hot.word` bytes each, and for a street its extent, which scoring
+measures the distance to the map's centre from. The section ends with 8 zero bytes, so a field can be loaded as
+four bytes.
+
+The block tables are checked when a shard is opened; a row's two offsets are checked when it is read. A row
+of a damaged file that points outside its section reads as an entry without words, and its cold record as
+zeros.
+
+Its **cold record** is read only for the hits of an answer, and for candidates of a query with a house number
+or postcode:
+
+| Cold record field | Size |
+| --- | --- |
+| name | varint |
+| postcode (plus one, 0 for none) | varint |
+| OpenStreetMap id and type: `id << 2 \| type` (1 node, 2 way, 3 relation; 0 and one more byte for any other) | varint, optional |
+| extent of what is not a street | as below, optional |
 | English name | varint, optional |
 | street and house number of a named object | 2 varints, optional |
-| counts: display words, name words, extra words, street words | 4 bytes |
-| word numbers: names, then extras (joined and split forms, transliterations), then the street's words | varints |
 | house numbers: offset and count | 2 varints, optional |
+
+An extent is the distance from the point to the west edge, doubled, with the low bit saying whether the
+distances to the north, east and south edge follow as three more varints. The extent of a point is one byte.
 
 An entry does not store the words of its town, county or state. Those belong to its place tuple, which thousands
 of entries share. In the other direction every tuple lists its entries, so "Hauptstraße" in "Hanau" starts from
