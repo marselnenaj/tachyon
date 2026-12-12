@@ -905,9 +905,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
     }
 }
 
-/// What the data looks like on disk right now: its real path and every shard's inode, size and time (sec + nsec).
+/// What the data looks like on disk right now: its real path and every shard's identity (inode, size and mtime).
 fn fingerprint(p: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     let real = std::fs::canonicalize(p).ok()?;
     let mut out = real.display().to_string();
     let mut files = vec![];
@@ -924,7 +923,8 @@ fn fingerprint(p: &std::path::Path) -> Option<String> {
     }
     for f in files {
         let m = std::fs::metadata(&f).ok()?;
-        out.push_str(&format!("|{}:{}:{}:{}:{}", f.display(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
+        let (path, ino, len, sec, nsec) = crate::format::file_ident(&f, &m);
+        out.push_str(&format!("|{}:{ino}:{len}:{sec}:{nsec}", path.display()));
     }
     Some(out)
 }

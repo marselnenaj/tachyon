@@ -127,9 +127,9 @@ impl World {
         let mut shards: Vec<Arc<Shard>> = Vec::new();
         for f in &files {
             let same = old.and_then(|o| {
-                use std::os::unix::fs::MetadataExt;
                 let m = std::fs::metadata(f).ok()?;
-                o.shards.iter().find(|s| s.ident == (f.clone(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())).cloned()
+                let ident = crate::format::file_ident(f, &m);
+                o.shards.iter().find(|s| s.ident == ident).cloned()
             });
             shards.push(match same {
                 Some(s) => s,

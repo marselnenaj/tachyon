@@ -6,6 +6,8 @@
 pub mod build;
 pub mod category;
 pub mod dump;
+#[cfg(feature = "ffi")]
+pub mod ffi;
 pub mod format;
 pub mod load;
 pub mod memo;

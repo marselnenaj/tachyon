@@ -1011,6 +1011,25 @@ fn cast<T>(b: &[u8]) -> &[T] {
     mid
 }
 
+/// Stable on-disk identity of a shard file across Unix and Windows for zero-copy reload reuse.
+pub fn file_ident(path: &Path, m: &std::fs::Metadata) -> (std::path::PathBuf, u64, u64, i64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (path.to_path_buf(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let (sec, nsec) = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        (path.to_path_buf(), 0, m.len(), sec, nsec)
+    }
+}
+
 impl Shard {
     pub fn open(path: &Path) -> Result<Shard, String> {
         if cfg!(target_endian = "big") {
@@ -1018,9 +1037,8 @@ impl Shard {
         }
         let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let ident = {
-            use std::os::unix::fs::MetadataExt;
             let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-            (path.to_path_buf(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+            file_ident(path, &m)
         };
         let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: {e}", path.display()))?;
         if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_V3 && &map[..8] != MAGIC_LEGACY) {

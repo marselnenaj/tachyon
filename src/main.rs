@@ -398,6 +398,11 @@ fn build(args: &[String]) {
                         p.district = d.to_string();
                     }
                 }
+                if let Some(ref st) = states {
+                    if !state_matches(&p, st) {
+                        return;
+                    }
+                }
                 b.add(&p)
             },
         )
@@ -463,7 +468,14 @@ fn build(args: &[String]) {
                 }
             }
         };
-        let st = match txt::read(input, delimiter, &mapping, &cc, |p| b.add(&p)) {
+        let st = match txt::read(input, delimiter, &mapping, &cc, |p| {
+            if let Some(ref st) = states {
+                if !state_matches(&p, st) {
+                    return;
+                }
+            }
+            b.add(&p);
+        }) {
             Ok(st) => st,
             Err(e) => {
                 // a malformed table is the user's data, not a bug: say what is wrong and stop
