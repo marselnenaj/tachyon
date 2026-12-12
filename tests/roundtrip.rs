@@ -3641,3 +3641,119 @@ fn v4_multi_block_roundtrip_matches_v3_across_hot_block_boundaries() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mobile_and_address_profiles_shrink_shard_and_preserve_core_search_and_reverse() {
+    use tachyon::build::{BuildOptions, Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-mobile-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let feed = |b: &mut Builder| {
+        b.add(&Place {
+            kind: Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Wien".into()],
+            name_en: "Vienna".into(),
+            cc: "at".into(),
+            lon: 16.3725,
+            lat: 48.2083,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 109166,
+            ..Default::default()
+        });
+        b.add(&Place {
+            kind: Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Neubaugasse".into()],
+            postcode: "1070".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: 16.3490,
+            lat: 48.2015,
+            lines: vec![vec![(1634900, 4820100), (1634905, 4820150), (1634910, 4820200), (1634920, 4820300)]],
+            importance: 0.3,
+            osm_type: b'W',
+            osm_id: 5001,
+            ..Default::default()
+        });
+        // Relevant mobile POI (pharmacy) with a house number
+        b.add(&Place {
+            kind: Kind::Poi,
+            key: "amenity".into(),
+            value: "pharmacy".into(),
+            names: vec!["Lindwurm Apotheke".into()],
+            street: "Neubaugasse".into(),
+            housenumber: "12".into(),
+            postcode: "1070".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: 16.3491,
+            lat: 48.2016,
+            importance: 0.05,
+            osm_type: b'N',
+            osm_id: 6001,
+            ..Default::default()
+        });
+        // Minor non-navigation POI (bench) carrying a house number: dropped as POI in mobile/address,
+        // but its house number 14 MUST still survive on Neubaugasse!
+        b.add(&Place {
+            kind: Kind::Poi,
+            key: "amenity".into(),
+            value: "bench".into(),
+            names: vec!["Parkbank Nord".into()],
+            street: "Neubaugasse".into(),
+            housenumber: "14".into(),
+            postcode: "1070".into(),
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: 16.3492,
+            lat: 48.2017,
+            importance: 0.01,
+            osm_type: b'N',
+            osm_id: 6002,
+            ..Default::default()
+        });
+    };
+
+    for (sub, opts) in [("full", BuildOptions::full()), ("mobile", BuildOptions::mobile()), ("address", BuildOptions::address())] {
+        let d = dir.join(sub);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut b = Builder::new("at", text::DE);
+        b.options = opts;
+        feed(&mut b);
+        b.finish(&d.join("at.idx"), "test").unwrap();
+    }
+
+    let sz = |sub: &str| std::fs::metadata(dir.join(sub).join("at.idx")).unwrap().len();
+    assert!(sz("mobile") < sz("full"), "mobile ({}) must be smaller than full ({})", sz("mobile"), sz("full"));
+    assert!(sz("address") <= sz("mobile"), "address ({}) must be <= mobile ({})", sz("address"), sz("mobile"));
+
+    // Mobile profile: pharmacy kept, bench dropped, house 14 from bench still found, typo search works without DictPairs, reverse works!
+    let wm = World::open(&dir.join("mobile")).unwrap();
+    let p_pharm = Query { q: "Lindwurm Apotheke".into(), lon: Some(16.35), lat: Some(48.20), limit: 3, typos: true, ..Default::default() };
+    assert!(!wm.search(&p_pharm).is_empty(), "mobile profile must keep pharmacy POI");
+
+    let p_bench = Query { q: "Parkbank Nord".into(), lon: Some(16.35), lat: Some(48.20), limit: 3, typos: true, ..Default::default() };
+    assert!(wm.search(&p_bench).is_empty(), "mobile profile must drop minor bench POI");
+
+    let p_hnr = Query { q: "Neubaugase 14 Wien".into(), lon: Some(16.35), lat: Some(48.20), limit: 3, typos: true, ..Default::default() };
+    let hnr_hits = wm.search(&p_hnr);
+    assert!(!hnr_hits.is_empty(), "typo search without DictPairs must still find Neubaugasse 14");
+    let hnr_json = wm.photon_json(&hnr_hits, "de");
+    assert!(hnr_json.contains("\"housenumber\":\"14\""), "house 14 from filtered POI must survive: {hnr_json}");
+
+    let rev = wm.reverse(16.3491, 48.2020, 3, 0.5);
+    assert!(!rev.is_empty(), "mobile profile reverse must work");
+
+    // Address profile: drops all POIs including pharmacy, still finds Neubaugasse 12 and 14!
+    let wa = World::open(&dir.join("address")).unwrap();
+    assert!(wa.search(&p_pharm).is_empty(), "address profile must drop POIs");
+    let hnr12 = wa.search(&Query { q: "Neubaugasse 12 Wien".into(), limit: 3, typos: true, ..Default::default() });
+    assert!(wa.photon_json(&hnr12, "de").contains("\"housenumber\":\"12\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

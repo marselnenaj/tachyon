@@ -186,11 +186,317 @@ pub struct Stats {
 /// The shard format a new `Builder` writes: 4, or 3 for the one before (`tachyon build --format 3`).
 pub static FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
 
+/// Which named POIs (`Kind::Poi`) a build profile keeps (places, streets, and house numbers are controlled separately).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PoiMode {
+    /// Keep every named POI (default server profile).
+    #[default]
+    All,
+    /// Keep offline-navigation/everyday POIs (supermarkets, pharmacies, fuel, transit, food, lodging, healthcare, landmarks)
+    /// and high-importance POIs (`importance >= 0.20`). House numbers attached to filtered-out POI buildings are still kept.
+    Mobile,
+    /// Drop all POI entries (keeps all places, streets, and house numbers including those carried by POI buildings).
+    None,
+}
+
+/// Optional section/content knobs for compact mobile, embedded, and low-RAM server shards (`--profile mobile|address`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BuildOptions {
+    pub house_osm: bool,
+    pub sounds: bool,
+    pub word_pairs: bool,
+    pub geom: bool,
+    pub coarse_geom: bool,
+    pub houses: bool,
+    pub poi_mode: PoiMode,
+    pub keep_poi_ext: bool,
+    pub keep_osm_id: bool,
+    pub adm_langs: bool,
+}
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+impl BuildOptions {
+    pub const fn full() -> Self {
+        Self {
+            house_osm: true,
+            sounds: true,
+            word_pairs: true,
+            geom: true,
+            coarse_geom: false,
+            houses: true,
+            poi_mode: PoiMode::All,
+            keep_poi_ext: true,
+            keep_osm_id: true,
+            adm_langs: true,
+        }
+    }
+    /// Compact offline/mobile profile: keeps all places, streets, house numbers, navigation/everyday POIs, and
+    /// coarse (~25m) street polylines for offline `/reverse`, omitting house OSM IDs, phonetic sounds, word pairs,
+    /// POI extents, entry OSM IDs, and translated admin tables.
+    pub const fn mobile() -> Self {
+        Self {
+            house_osm: false,
+            sounds: false,
+            word_pairs: false,
+            geom: true,
+            coarse_geom: true,
+            houses: true,
+            poi_mode: PoiMode::Mobile,
+            keep_poi_ext: false,
+            keep_osm_id: false,
+            adm_langs: false,
+        }
+    }
+    /// Pure address profile: keeps all places, streets, and house numbers, drops all POIs and optional auxiliary sections.
+    pub const fn address() -> Self {
+        Self {
+            house_osm: false,
+            sounds: false,
+            word_pairs: false,
+            geom: false,
+            coarse_geom: false,
+            houses: true,
+            poi_mode: PoiMode::None,
+            keep_poi_ext: false,
+            keep_osm_id: false,
+            adm_langs: false,
+        }
+    }
+    /// Packs into a bitmask where `0` equals `BuildOptions::full()`.
+    pub const fn to_bits(self) -> u32 {
+        let mut b = 0u32;
+        if !self.house_osm {
+            b |= 1 << 0;
+        }
+        if !self.sounds {
+            b |= 1 << 1;
+        }
+        if !self.word_pairs {
+            b |= 1 << 2;
+        }
+        if !self.geom {
+            b |= 1 << 3;
+        }
+        if self.coarse_geom {
+            b |= 1 << 4;
+        }
+        if !self.houses {
+            b |= 1 << 5;
+        }
+        b |= match self.poi_mode {
+            PoiMode::All => 0,
+            PoiMode::Mobile => 1 << 6,
+            PoiMode::None => 2 << 6,
+        };
+        if !self.keep_poi_ext {
+            b |= 1 << 8;
+        }
+        if !self.keep_osm_id {
+            b |= 1 << 9;
+        }
+        if !self.adm_langs {
+            b |= 1 << 10;
+        }
+        b
+    }
+    pub const fn from_bits(b: u32) -> Self {
+        Self {
+            house_osm: (b & (1 << 0)) == 0,
+            sounds: (b & (1 << 1)) == 0,
+            word_pairs: (b & (1 << 2)) == 0,
+            geom: (b & (1 << 3)) == 0,
+            coarse_geom: (b & (1 << 4)) != 0,
+            houses: (b & (1 << 5)) == 0,
+            poi_mode: match (b >> 6) & 3 {
+                1 => PoiMode::Mobile,
+                2 => PoiMode::None,
+                _ => PoiMode::All,
+            },
+            keep_poi_ext: (b & (1 << 8)) == 0,
+            keep_osm_id: (b & (1 << 9)) == 0,
+            adm_langs: (b & (1 << 10)) == 0,
+        }
+    }
+}
+
+/// Default build options for CLI builds (`0` == `BuildOptions::full()`).
+pub static OPTIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_default_options(opts: BuildOptions) {
+    OPTIONS.store(opts.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+pub fn default_options() -> BuildOptions {
+    BuildOptions::from_bits(OPTIONS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a `Kind::Poi` object is kept in the `mobile` offline-navigation profile.
+pub fn is_mobile_poi(key: &str, value: &str, importance: f32) -> bool {
+    if importance >= 0.20 {
+        return true;
+    }
+    match key {
+        "healthcare" => true,
+        "amenity" => matches!(
+            value,
+            "pharmacy"
+                | "hospital"
+                | "clinic"
+                | "doctors"
+                | "dentist"
+                | "fuel"
+                | "charging_station"
+                | "parking"
+                | "parking_entrance"
+                | "restaurant"
+                | "cafe"
+                | "fast_food"
+                | "bar"
+                | "pub"
+                | "biergarten"
+                | "bakery"
+                | "atm"
+                | "bank"
+                | "post_office"
+                | "police"
+                | "fire_station"
+                | "townhall"
+                | "library"
+                | "university"
+                | "college"
+                | "school"
+                | "kindergarten"
+                | "cinema"
+                | "theatre"
+                | "bus_station"
+                | "ferry_terminal"
+                | "bicycle_rental"
+                | "car_rental"
+                | "toilets"
+                | "marketplace"
+                | "place_of_worship"
+                | "community_centre"
+        ),
+        "shop" => matches!(
+            value,
+            "supermarket"
+                | "convenience"
+                | "bakery"
+                | "butcher"
+                | "chemist"
+                | "department_store"
+                | "mall"
+                | "hardware"
+                | "doityourself"
+                | "electronics"
+                | "bicycle"
+                | "car_repair"
+                | "optician"
+                | "books"
+                | "clothes"
+                | "shoes"
+                | "furniture"
+                | "florist"
+                | "kiosk"
+                | "beverages"
+                | "greengrocer"
+                | "organic"
+                | "variety_store"
+        ),
+        "tourism" => matches!(
+            value,
+            "hotel"
+                | "motel"
+                | "hostel"
+                | "guest_house"
+                | "apartment"
+                | "camp_site"
+                | "caravan_site"
+                | "alpine_hut"
+                | "museum"
+                | "attraction"
+                | "viewpoint"
+                | "gallery"
+                | "theme_park"
+                | "zoo"
+                | "aquarium"
+                | "information"
+                | "castle"
+        ),
+        "railway" | "public_transport" | "aeroway" => matches!(
+            value,
+            "station" | "halt" | "tram_stop" | "subway_entrance" | "stop_position" | "platform" | "aerodrome" | "terminal" | "helipad"
+        ),
+        "highway" => matches!(value, "bus_stop" | "services" | "rest_area" | "motorway_junction"),
+        "leisure" => matches!(
+            value,
+            "park" | "swimming_pool" | "sports_centre" | "stadium" | "fitness_centre" | "playground" | "marina" | "beach_resort" | "water_park"
+        ),
+        "historic" => matches!(value, "castle" | "monument" | "memorial" | "ruins" | "archaeological_site"),
+        "natural" => matches!(value, "peak" | "beach" | "glacier" | "spring" | "hot_spring" | "cave_entrance" | "waterfall"),
+        _ => false,
+    }
+}
+
+/// Ramer-Douglas-Peucker simplification for street polylines in `1e-5` deg units (~1 m/unit), preserving endpoints.
+pub fn simplify_polyline(pts: &[(i32, i32)], tol: i32, max_pts: usize) -> Vec<(i32, i32)> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let tol_sq = (tol as i64) * (tol as i64);
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    let mut stack = vec![(0usize, pts.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (ax, ay) = (pts[a].0 as i64, pts[a].1 as i64);
+        let (bx, by) = (pts[b].0 as i64, pts[b].1 as i64);
+        let (dx, dy) = (bx - ax, by - ay);
+        let len_sq = dx * dx + dy * dy;
+        let (mut best_i, mut best_d) = (a, -1i64);
+        for (i, &(px, py)) in pts.iter().enumerate().take(b).skip(a + 1) {
+            let (vx, vy) = (px as i64 - ax, py as i64 - ay);
+            let d_sq = if len_sq == 0 {
+                vx * vx + vy * vy
+            } else {
+                let cross = vx * dy - vy * dx;
+                (cross * cross) / len_sq
+            };
+            if d_sq > best_d {
+                best_d = d_sq;
+                best_i = i;
+            }
+        }
+        if best_d > tol_sq {
+            keep[best_i] = true;
+            stack.push((a, best_i));
+            stack.push((best_i, b));
+        }
+    }
+    let mut out: Vec<(i32, i32)> = pts.iter().zip(keep).filter_map(|(&p, k)| k.then_some(p)).collect();
+    if out.len() > max_pts && max_pts >= 2 {
+        let mut thin = Vec::with_capacity(max_pts);
+        let last = out.len() - 1;
+        for k in 0..max_pts {
+            thin.push(out[k * last / (max_pts - 1)]);
+        }
+        out = thin;
+    }
+    out
+}
+
 pub struct Builder {
     pub cc: String,
     pub langs: u32,
     /// 4: hot rows and cold records; 3: one varint record an entry
     pub format: u8,
+    /// Optional section/content knobs (default: `BuildOptions::full()`).
+    pub options: BuildOptions,
     pub sources: Vec<String>,
     pub data_date: String,
     pub countries: BTreeMap<String, BTreeMap<String, String>>,
@@ -510,13 +816,13 @@ impl Numbers {
 
     /// The first half of `add`: numbers texts, tuple and class. Tuples and classes are numbered in place order;
     /// string numbers don't matter (strings are sorted on write).
-    fn rec(&mut self, p: &Place, lines: Vec<Vec<(i32, i32)>>) -> Rec {
+    fn rec(&mut self, p: &Place, lines: Vec<Vec<(i32, i32)>>, opts: BuildOptions) -> Rec {
         let (x, y) = (e7(p.lon), e7(p.lat));
         let adm = self.place_adm(p);
         let city = self.adms[adm as usize][0];
         let postcode = self.place_postcode(p);
         let mut adm_langs = Vec::new();
-        if !p.adm_langs.is_empty() {
+        if opts.adm_langs && !p.adm_langs.is_empty() {
             let cur = self.adms[adm as usize];
             for (field, lc, val) in &p.adm_langs {
                 let v = val.trim();
@@ -536,10 +842,10 @@ impl Numbers {
             }
         }
         let mut house = None;
-        if !p.housenumber.is_empty() && !p.street.is_empty() && p.housenumber.len() <= 24 {
+        if opts.houses && !p.housenumber.is_empty() && !p.street.is_empty() && p.housenumber.len() <= 24 {
             let (street, key) = self.house_street(p);
             let hn = self.strs.id(p.housenumber.trim());
-            let mut osm = format::pack_osm(p.osm_type, p.osm_id);
+            let mut osm = if opts.house_osm { format::pack_osm(p.osm_type, p.osm_id) } else { 0 };
             if osm != 0 && p.kind == Kind::House {
                 osm |= 1u64 << 61;
             }
@@ -549,13 +855,24 @@ impl Numbers {
         if p.kind == Kind::House || p.names.is_empty() || p.names[0].is_empty() {
             return rec;
         }
+        let poi = p.kind == Kind::Poi;
+        if poi {
+            match opts.poi_mode {
+                PoiMode::All => {}
+                PoiMode::Mobile => {
+                    if !is_mobile_poi(&p.key, &p.value, p.importance) {
+                        return rec;
+                    }
+                }
+                PoiMode::None => return rec,
+            }
+        }
         let street = p.kind == Kind::Street;
         let highway = p.key == "highway";
         let names: Vec<u32> = p.names.iter().map(|n| self.strs.id(n)).collect();
         let key = if street { self.place_key(p, true) } else { 0 };
         // a non-highway street's class depends on the merge: `add` sets it afterwards
         let class = if !street || highway { self.class(&p.key, &p.value) } else { NONE };
-        let poi = p.kind == Kind::Poi;
         // subtle street-class tie-breaker (zero index size cost; breaks ties between equal street names)
         let bonus = if street && highway {
             match p.value.as_str() {
@@ -567,10 +884,23 @@ impl Numbers {
         } else {
             0.0
         };
+        let lines = if !opts.geom {
+            Vec::new()
+        } else if opts.coarse_geom {
+            lines.into_iter().map(|l| simplify_polyline(&l, 25, 12)).filter(|l| l.len() >= 2).collect()
+        } else {
+            lines
+        };
+        let (osm_type, osm_id) = if opts.keep_osm_id { (p.osm_type, p.osm_id) } else { (0, 0) };
+        let ext = if poi && !opts.keep_poi_ext {
+            [0; 4]
+        } else {
+            p.bbox.map(|b| [e7(b[0]), e7(b[1]), e7(b[2]), e7(b[3])]).unwrap_or([0; 4])
+        };
         rec.entry = Some(Box::new(Entry {
             kind: p.kind,
-            osm_type: p.osm_type,
-            osm_id: p.osm_id,
+            osm_type,
+            osm_id,
             names,
             key,
             class,
@@ -592,7 +922,7 @@ impl Numbers {
             },
             importance: p.importance,
             imp: (p.importance + bonus).min(1.0),
-            ext: p.bbox.map(|b| [e7(b[0]), e7(b[1]), e7(b[2]), e7(b[3])]).unwrap_or([0; 4]),
+            ext,
             span: p.bbox.map(|b| ((b[2] - b[0]).abs() + (b[1] - b[3]).abs()) as f32).unwrap_or(0.0),
             lines,
         }));
@@ -624,6 +954,7 @@ impl LocalBatch {
 
 /// The part of `add_batch` that needs no other place: numbers `places` for a shard of languages `langs`.
 pub fn number_batch(langs: u32, places: Vec<Place>) -> LocalBatch {
+    let opts = default_options();
     let mut n = Numbers::new(langs);
     let mut items = Vec::with_capacity(places.len());
     for mut p in places {
@@ -632,7 +963,7 @@ pub fn number_batch(langs: u32, places: Vec<Place>) -> LocalBatch {
             continue;
         }
         let lines = std::mem::take(&mut p.lines);
-        let r = n.rec(&p, lines);
+        let r = n.rec(&p, lines, opts);
         items.push(Item::Rec(r, n.marks()));
     }
     LocalBatch { strs: n.strs.list, keys: n.keys.list, adms: n.adms, classes: n.classes, items }
@@ -704,6 +1035,7 @@ impl Builder {
             cc: cc.to_string(),
             langs,
             format: FORMAT.load(std::sync::atomic::Ordering::Relaxed),
+            options: default_options(),
             sources: Vec::new(),
             data_date: String::new(),
             countries: BTreeMap::new(),
@@ -836,7 +1168,7 @@ impl Builder {
     /// Adds one place without the pipeline.
     pub fn add(&mut self, p: &Place) {
         self.settle();
-        let rec = self.n.rec(p, p.lines.clone());
+        let rec = self.n.rec(p, p.lines.clone(), self.options);
         self.vote(&rec);
         let late_class = rec.entry.as_ref().is_some_and(|e| e.class == NONE);
         let made = self.m.apply(rec);
@@ -862,7 +1194,7 @@ impl Builder {
                 continue;
             }
             let lines = std::mem::take(&mut p.lines);
-            let r = self.n.rec(p, lines);
+            let r = self.n.rec(p, lines, self.options);
             self.vote(&r);
             if r.house.is_some() || r.entry.is_some() {
                 recs.push(r);
@@ -1344,6 +1676,7 @@ impl Builder {
 
         // section groups are built in memory in parallel, then written in their usual order
         let adms = &self.n.adms;
+        let opts = self.options;
         type Job<'a> = Box<dyn FnOnce() -> io::Result<Sections> + Send + 'a>;
         let jobs: Vec<Job> = vec![
             Box::new(|| {
@@ -1365,9 +1698,13 @@ impl Builder {
                 let masks: Vec<u64> = dict.iter().map(|d| text::mask(d)).collect();
                 w.section_u64(Sec::DictMask, &masks)?;
                 drop(masks);
-                let pairs: Vec<u64> = dict.iter().map(|d| text::pairs(d)).collect();
-                w.section_u64(Sec::DictPairs, &pairs)?;
-                drop(pairs);
+                if opts.word_pairs {
+                    let pairs: Vec<u64> = dict.iter().map(|d| text::pairs(d)).collect();
+                    w.section_u64(Sec::DictPairs, &pairs)?;
+                    drop(pairs);
+                } else {
+                    w.section_u64(Sec::DictPairs, &[])?;
+                }
                 let lens: Vec<u8> = dict.iter().map(|d| d.chars().count().min(255) as u8).collect();
                 w.section(Sec::DictLen, &lens)?;
                 Ok(w)
@@ -1814,7 +2151,7 @@ impl Builder {
                 let mut w = Sections::default();
                 // German sounds: words by their phonetic code
                 let mut phon: Vec<u64> = Vec::new();
-                if langs & text::DE != 0 {
+                if opts.sounds && langs & text::DE != 0 {
                     for (i, d) in dict.iter().enumerate() {
                         if d.len() >= 4 && d.bytes().all(|b| b.is_ascii_lowercase()) {
                             let c = text::koeln(d);
@@ -1903,28 +2240,30 @@ impl Builder {
                 // simplified street polylines for reverse geocoding
                 let mut geom_off: Vec<u64> = Vec::new();
                 w.begin(Sec::GeomData)?;
-                for (i, d) in drafts.iter().enumerate() {
-                    if d.lines.is_empty() {
-                        continue;
-                    }
-                    let at = w.len();
-                    if at > u32::MAX as u64 {
-                        break;
-                    }
-                    geom_off.push((i as u64) << 32 | at);
-                    buf.clear();
-                    put(d.lines.len() as u64, &mut buf);
-                    let (ex, ey) = (unit(d.x), unit(d.y));
-                    for line in &d.lines {
-                        put(line.len() as u64, &mut buf);
-                        let (mut px, mut py) = (ex, ey);
-                        for &(ux, uy) in line {
-                            put_signed((ux - px) as i64, &mut buf);
-                            put_signed((uy - py) as i64, &mut buf);
-                            (px, py) = (ux, uy);
+                if opts.geom {
+                    for (i, d) in drafts.iter().enumerate() {
+                        if d.lines.is_empty() {
+                            continue;
                         }
+                        let at = w.len();
+                        if at > u32::MAX as u64 {
+                            break;
+                        }
+                        geom_off.push((i as u64) << 32 | at);
+                        buf.clear();
+                        put(d.lines.len() as u64, &mut buf);
+                        let (ex, ey) = (unit(d.x), unit(d.y));
+                        for line in &d.lines {
+                            put(line.len() as u64, &mut buf);
+                            let (mut px, mut py) = (ex, ey);
+                            for &(ux, uy) in line {
+                                put_signed((ux - px) as i64, &mut buf);
+                                put_signed((uy - py) as i64, &mut buf);
+                                (px, py) = (ux, uy);
+                            }
+                        }
+                        w.write(&buf)?;
                     }
-                    w.write(&buf)?;
                 }
                 w.end();
                 w.section_u64(Sec::GeomOff, &geom_off)?;
@@ -1948,16 +2287,19 @@ impl Builder {
                 w.section_u64(Sec::LangNames, &lnames)?;
 
                 // translated administrative names (en, de, fr, it) per adm tuple when different from local name
-                let mut adm_lnames: Vec<u64> = Vec::with_capacity(adm_langs.len());
-                for (&(adm, field, lc), &s) in &adm_langs {
-                    let ls = sid[s as usize];
-                    if ls != NONE && ls < (1 << 28) && (adm as u64) < (1 << 28) && field < 5 && lc < 4 {
-                        let tag = ((adm as u64) << 8) | ((field as u64) << 4) | (lc as u64);
-                        adm_lnames.push((tag << 28) | ls as u64);
+                let mut adm_lnames: Vec<u64> = Vec::new();
+                if opts.adm_langs {
+                    adm_lnames.reserve(adm_langs.len());
+                    for (&(adm, field, lc), &s) in &adm_langs {
+                        let ls = sid[s as usize];
+                        if ls != NONE && ls < (1 << 28) && (adm as u64) < (1 << 28) && field < 5 && lc < 4 {
+                            let tag = ((adm as u64) << 8) | ((field as u64) << 4) | (lc as u64);
+                            adm_lnames.push((tag << 28) | ls as u64);
+                        }
                     }
+                    adm_lnames.sort_unstable();
+                    adm_lnames.dedup();
                 }
-                adm_lnames.sort_unstable();
-                adm_lnames.dedup();
                 w.section_u64(Sec::AdmLangNames, &adm_lnames)?;
                 Ok(w)
             }),
@@ -1993,37 +2335,39 @@ impl Builder {
                 // that have at least one house number with an OSM identity (optional backwards-compatible section)
                 let mut num_osm_off: Vec<u64> = Vec::new();
                 w.begin(Sec::NumOsmData)?;
-                for (i, d) in drafts.iter().enumerate() {
-                    if d.nums.is_empty() || !d.nums.iter().any(|n| format::unpack_osm(n.3).is_some()) {
-                        continue;
-                    }
-                    let at = w.len();
-                    if at > u32::MAX as u64 {
-                        break;
-                    }
-                    num_osm_off.push((i as u64) << 32 | at);
-                    buf.clear();
-                    let mut prev = [0i64; 4];
-                    for &(_, _, _, osm) in &d.nums {
-                        if let Some((ch, oid)) = format::unpack_osm(osm) {
-                            let t: usize = match ch {
-                                b'N' => 1,
-                                b'W' => 2,
-                                b'R' => 3,
-                                _ => {
-                                    buf.push(0);
-                                    continue;
-                                }
-                            };
-                            let delta = oid as i64 - prev[t];
-                            prev[t] = oid as i64;
-                            let zz = ((delta << 1) ^ (delta >> 63)) as u64;
-                            put((zz << 2) | (t as u64), &mut buf);
-                        } else {
-                            buf.push(0);
+                if opts.house_osm && opts.houses {
+                    for (i, d) in drafts.iter().enumerate() {
+                        if d.nums.is_empty() || !d.nums.iter().any(|n| format::unpack_osm(n.3).is_some()) {
+                            continue;
                         }
+                        let at = w.len();
+                        if at > u32::MAX as u64 {
+                            break;
+                        }
+                        num_osm_off.push((i as u64) << 32 | at);
+                        buf.clear();
+                        let mut prev = [0i64; 4];
+                        for &(_, _, _, osm) in &d.nums {
+                            if let Some((ch, oid)) = format::unpack_osm(osm) {
+                                let t: usize = match ch {
+                                    b'N' => 1,
+                                    b'W' => 2,
+                                    b'R' => 3,
+                                    _ => {
+                                        buf.push(0);
+                                        continue;
+                                    }
+                                };
+                                let delta = oid as i64 - prev[t];
+                                prev[t] = oid as i64;
+                                let zz = ((delta << 1) ^ (delta >> 63)) as u64;
+                                put((zz << 2) | (t as u64), &mut buf);
+                            } else {
+                                buf.push(0);
+                            }
+                        }
+                        w.write(&buf)?;
                     }
-                    w.write(&buf)?;
                 }
                 w.end();
                 w.section_u64(Sec::NumOsmOff, &num_osm_off)?;
