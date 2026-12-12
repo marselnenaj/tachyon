@@ -705,7 +705,7 @@ fn main() {
                     s.meta.data_date
                 );
                 if flag(&args, "--sections") {
-                    const NAMES: [&str; 35] = [
+                    const NAMES: [&str; 39] = [
                         "",
                         "meta",
                         "string blocks",
@@ -741,6 +741,10 @@ fn main() {
                         "adm lang names",
                         "house osm offsets",
                         "house osm ids",
+                        "entry hot rows",
+                        "entry hot offsets",
+                        "entry cold records",
+                        "entry cold offsets",
                     ];
                     for (id, len) in s.section_sizes() {
                         println!("    {:16} {:>10.2} MB", NAMES[id as usize], len as f64 / 1e6);

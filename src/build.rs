@@ -4,7 +4,7 @@
 //! Entries are numbered by rank (importance first), so every posting list starts with its most important
 //! entries and a search that cannot look at all of a common word's entries looks at the best ones.
 use crate::category;
-use crate::format::{self, put, put_signed, Meta, Sec, SecWrite, Sections, Writer, CELL, ENT_BLOCK, NONE, PFX_KEY, PFX_MIN_WORDS, PFX_TOP};
+use crate::format::{self, put, put_signed, Hot, Meta, Sec, SecWrite, Sections, Writer, CELL, ENT_BLOCK, HOT_BLOCK, NONE, PFX_KEY, PFX_MIN_WORDS, PFX_TOP};
 use crate::text;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::hash::BuildHasherDefault;
@@ -183,9 +183,14 @@ pub struct Stats {
     pub bytes: u64,
 }
 
+/// The shard format a new `Builder` writes: 4, or 3 for the one before (`tachyon build --format 3`).
+pub static FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
 pub struct Builder {
     pub cc: String,
     pub langs: u32,
+    /// 4: hot rows and cold records; 3: one varint record an entry
+    pub format: u8,
     pub sources: Vec<String>,
     pub data_date: String,
     pub countries: BTreeMap<String, BTreeMap<String, String>>,
@@ -698,6 +703,7 @@ impl Builder {
         Builder {
             cc: cc.to_string(),
             langs,
+            format: FORMAT.load(std::sync::atomic::Ordering::Relaxed),
             sources: Vec::new(),
             data_date: String::new(),
             countries: BTreeMap::new(),
@@ -1301,6 +1307,19 @@ impl Builder {
             (x0, y0, x1, y1) = (0, 0, 0, 0);
         }
         let house_numbers: u64 = drafts.iter().map(|d| d.nums.len() as u64).sum();
+        // (v4: a hot row gives each field as many bytes as this shard's largest value needs)
+        let v4 = self.format != 3;
+        let hot = if v4 {
+            Hot {
+                class: Hot::width(drafts.iter().map(|d| d.class as u64).max().unwrap_or(0)),
+                adm: Hot::width(drafts.iter().map(|d| d.adm.wrapping_add(1) as u64).max().unwrap_or(0)),
+                x: Hot::width((x1 - x0) as u64),
+                y: Hot::width((y1 - y0) as u64),
+                word: Hot::width(tok.iter().map(|&t| t as u64).max().unwrap_or(0)),
+            }
+        } else {
+            Hot::default()
+        };
         let meta = Meta {
             cc: self.cc.clone(),
             langs,
@@ -1314,9 +1333,13 @@ impl Builder {
             bbox: [x0 as f64 / 1e5, y0 as f64 / 1e5, x1 as f64 / 1e5, y1 as f64 / 1e5],
             origin: [x0, y0],
             countries: self.countries.clone(),
+            hot,
         };
         let tmp = out.with_extension("part");
         let mut w = Writer::create(&tmp)?;
+        if !v4 {
+            w = w.v3();
+        }
         w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
 
         // section groups are built in memory in parallel, then written in their usual order
@@ -1417,7 +1440,114 @@ impl Builder {
                 }
                 w.end();
 
-                // the entries
+                // the entries, v4: a fixed-width row each (what scoring, reverse and routing read), in blocks of
+                // `HOT_BLOCK` with those entries' word numbers behind; what only an answer shows in a cold record
+                if v4 {
+                    let le = |v: u32, width: u8, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes()[..width as usize]);
+                    let mut hot_off: Vec<u64> = Vec::with_capacity(n / HOT_BLOCK + 1);
+                    let mut cold_off: Vec<u64> = Vec::with_capacity(n / HOT_BLOCK + 1);
+                    let mut cold: Vec<u8> = Vec::new();
+                    let (mut rows, mut area): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+                    let put_ext = |e: [i32; 4], x: i32, y: i32, out: &mut Vec<u8>| {
+                        let rest = [(e[1] - y).max(0) as u64, (e[2] - x).max(0) as u64, (y - e[3]).max(0) as u64];
+                        let any = rest.iter().any(|&v| v != 0);
+                        put(((x - e[0]).max(0) as u64) << 1 | u64::from(any), out);
+                        if any {
+                            rest.iter().for_each(|&v| put(v, out));
+                        }
+                    };
+                    w.begin(Sec::EntHot)?;
+                    for first in (0..n).step_by(HOT_BLOCK) {
+                        hot_off.push(w.len());
+                        cold_off.push(cold.len() as u64);
+                        let cold_base = cold.len();
+                        rows.clear();
+                        area.clear();
+                        for i in first..(first + HOT_BLOCK).min(n) {
+                            let d = &drafts[i];
+                            let has_addr = d.street != 0 || d.hnr != 0;
+                            let mut flags = d.kind;
+                            if d.ext != [0; 4] {
+                                flags |= format::F_EXT;
+                            }
+                            if !d.nums.is_empty() {
+                                flags |= format::F_NUM;
+                            }
+                            if d.osm_id != 0 {
+                                flags |= format::F_OSM;
+                            }
+                            if d.name_en != 0 && d.name_en != d.names[0] {
+                                flags |= format::F_EN;
+                            }
+                            if has_addr {
+                                flags |= format::F_ADDR;
+                            }
+                            if joined[i] {
+                                flags |= format::F_JOINED;
+                            }
+                            let (x, y) = (unit(d.x), unit(d.y));
+                            rows.push(flags);
+                            rows.push((d.imp.clamp(0.0, 1.0) * 255.0).round() as u8);
+                            rows.push(d.rank);
+                            rows.extend_from_slice(&counts[i]);
+                            le(d.class, hot.class, &mut rows);
+                            le(d.adm.wrapping_add(1), hot.adm, &mut rows);
+                            le((x - x0) as u32, hot.x, &mut rows);
+                            le((y - y0) as u32, hot.y, &mut rows);
+                            let at_cold = cold.len() - cold_base;
+                            assert!(area.len() <= u16::MAX as usize && at_cold <= u16::MAX as usize, "a block of entries too large");
+                            rows.extend_from_slice(&(area.len() as u16).to_le_bytes());
+                            rows.extend_from_slice(&(at_cold as u16).to_le_bytes());
+                            for &t in &tok[tok_at[i] as usize..tok_at[i + 1] as usize] {
+                                le(t, hot.word, &mut area);
+                            }
+                            // (a street's extent with its words: scoring reads it; any other's in the cold record)
+                            let ext_hot = flags & format::F_EXT != 0 && d.kind == 1;
+                            if ext_hot {
+                                put_ext(d.ext.map(unit), x, y, &mut area);
+                            }
+                            put(sid[d.names[0] as usize] as u64, &mut cold);
+                            put(opt(d.postcode), &mut cold);
+                            if flags & format::F_OSM != 0 {
+                                assert!(d.osm_id < 1 << 62, "an OSM id over 62 bits");
+                                let t = match d.osm_type {
+                                    b'N' => 1,
+                                    b'W' => 2,
+                                    b'R' => 3,
+                                    _ => 0,
+                                };
+                                put(d.osm_id << 2 | t, &mut cold);
+                                if t == 0 {
+                                    cold.push(d.osm_type);
+                                }
+                            }
+                            if flags & format::F_EXT != 0 && !ext_hot {
+                                put_ext(d.ext.map(unit), x, y, &mut cold);
+                            }
+                            if flags & format::F_EN != 0 {
+                                put(sid[d.name_en as usize] as u64, &mut cold);
+                            }
+                            if has_addr {
+                                put(opt(d.street), &mut cold);
+                                put(opt(d.hnr), &mut cold);
+                            }
+                            if flags & format::F_NUM != 0 {
+                                put(num_at[i], &mut cold);
+                                put(d.nums.len() as u64, &mut cold);
+                            }
+                        }
+                        w.write(&rows)?;
+                        w.write(&area)?;
+                    }
+                    // (the last field is loaded as four bytes)
+                    w.write(&[0u8; 8])?;
+                    w.end();
+                    w.section_u64(Sec::EntHotOff, &hot_off)?;
+                    w.section(Sec::EntCold, &cold)?;
+                    w.section_u64(Sec::EntColdOff, &cold_off)?;
+                    return Ok(w);
+                }
+                // the entries, v3
                 let mut blocks: Vec<u64> = Vec::with_capacity(n / ENT_BLOCK + 1);
                 let mut rec = Vec::new();
                 w.begin(Sec::EntData)?;
