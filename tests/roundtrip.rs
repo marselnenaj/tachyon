@@ -506,6 +506,118 @@ fn house_preserves_postcode_when_street_spans_postcodes() {
 }
 
 #[test]
+fn postcode_and_town_prefix_is_not_crowded_out_by_chemin_abbreviation() {
+    // Regression (#49): in a French-rules shard `ch` was rewritten to `chemin` at query time, so the
+    // still-being-typed town prefix in `7000 Ch` never matched Chur, while `7000 Chu` did.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-postcode-ch", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("ch", text::country_langs("ch"));
+    for (i, (name, postcode, state, lon, lat, importance)) in [
+        ("Chur", "7000", "Graubünden", 9.53, 46.85, 0.65),
+        ("Cham", "6330", "Zug", 8.46, 47.18, 0.55),
+        ("Château-d'Oex", "1660", "Vaud", 7.13, 46.48, 0.50),
+    ]
+    .iter()
+    .enumerate()
+    {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Place,
+            key: "place".into(),
+            value: "town".into(),
+            names: vec![name.to_string()],
+            postcode: postcode.to_string(),
+            state: state.to_string(),
+            cc: "ch".into(),
+            lon: *lon,
+            lat: *lat,
+            importance: *importance,
+            osm_type: b'N',
+            osm_id: 100 + i as u64,
+            atype: "city".into(),
+            ..Default::default()
+        });
+    }
+    // Enough `Chemin …` streets elsewhere to crowd a top-50 answer if `Ch` only means `chemin`.
+    for i in 0..60u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec!["Chemin du Lac".into()],
+            postcode: format!("{}", 1000 + i),
+            city: format!("Ville{i}"),
+            state: "Vaud".into(),
+            cc: "ch".into(),
+            lon: 6.6 + i as f64 * 0.001,
+            lat: 46.52,
+            importance: 0.3,
+            osm_type: b'W',
+            osm_id: 1000 + i as u64,
+            ..Default::default()
+        });
+    }
+    for (i, name) in ["Chemin des Pins", "Ch. des Sapins"].iter().enumerate() {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Street,
+            key: "highway".into(),
+            value: "residential".into(),
+            names: vec![name.to_string()],
+            postcode: "1000".into(),
+            city: "Lausanne".into(),
+            state: "Vaud".into(),
+            cc: "ch".into(),
+            lon: 6.63 + i as f64 * 0.001,
+            lat: 46.52,
+            importance: 0.3,
+            osm_type: b'W',
+            osm_id: 2000 + i as u64,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("ch.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let names = |q: &str| -> Vec<String> {
+        let p = Query { q: q.into(), lon: None, lat: None, limit: 50, bbox: None, typos: true, zoom: None, filter: None };
+        let hits = w.search(&p);
+        let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
+        j["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let props = &f["properties"];
+                [props["name"].as_str().unwrap_or(""), props["city"].as_str().unwrap_or("")]
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    };
+    for (q, town) in [("7000 Ch", "Chur"), ("6330 Ch", "Cham"), ("1660 Ch", "Château-d'Oex"), ("7000 Chu", "Chur")] {
+        let got = names(q);
+        assert!(got.iter().any(|n| n == town), "{q} should keep {town} in the top 50, got {got:?}");
+    }
+    // The full word still means the street kind, not a town prefix.
+    let got = names("7000 Chemin");
+    assert!(got.first().is_some_and(|n| n.starts_with("Chemin")), "7000 Chemin got {got:?}");
+    assert!(!got.iter().any(|n| n == "Chur"), "7000 Chemin should not match Chur, got {got:?}");
+    // The abbreviation still finds streets, in either written form on either side.
+    for (q, street) in [
+        ("Ch des Pins", "Chemin des Pins Lausanne"),
+        ("Chemin des Pins", "Chemin des Pins Lausanne"),
+        ("Ch des Sapins", "Ch. des Sapins Lausanne"),
+        ("Chemin des Sapins", "Ch. des Sapins Lausanne"),
+    ] {
+        let got = names(q);
+        assert_eq!(got.first().map(String::as_str), Some(street), "{q} got {got:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multi_shard_typo_lookup_without_map_position() {
     let dir = std::env::temp_dir().join(format!("tachyon-test-{}-multishard-typo", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

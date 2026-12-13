@@ -293,12 +293,22 @@ const ABBR_FR: &[(&str, &str)] = &[
     ("place", "pl"),
     ("docteur", "dr"),
     ("general", "gal"),
-    // Expanded to full OSM form so existing shards work without rebuilding
-    ("fg", "faubourg"),
-    ("imp", "impasse"),
-    ("ch", "chemin"),
-    ("rte", "route"),
 ];
+/// French abbreviations the index expands to the full OSM form, so existing shards work without rebuilding.
+/// A query keeps the typed form instead and takes the full form as an alternative (`fr_abbrev_alt`): rewriting
+/// the query outright would lose the still-being-typed prefix, so `7000 Ch` meant only `chemin` streets and
+/// never the town Chur it begins (#49).
+const ABBR_FR_EXPAND: &[(&str, &str)] = &[("fg", "faubourg"), ("imp", "impasse"), ("ch", "chemin"), ("rte", "route")];
+
+/// The full form of a French street abbreviation as typed (`ch` is `chemin`), for query-time expansion
+/// alongside the literal typed word. None when `w` is not one, or French rules are off.
+pub fn fr_abbrev_alt(w: &str, langs: u32) -> Option<&'static str> {
+    if langs & FR == 0 {
+        return None;
+    }
+    ABBR_FR_EXPAND.iter().find(|(from, _)| *from == w).map(|(_, to)| *to)
+}
+
 const ABBR_NL: &[(&str, &str)] = &[
     ("str", "straat"),
     ("st", "sint"),
@@ -566,15 +576,26 @@ fn umlaut(w: &str) -> String {
 
 /// A folded word as the index keeps it.
 pub fn canon(w: &str, langs: u32) -> String {
+    canon_inner(w, langs, false)
+}
+
+/// `canon`, except that a query keeps a French abbreviation as typed (`ch`, not `chemin`): the search adds
+/// the full form as an alternative, and the typed form still prefix-matches the names it begins (#49).
+fn canon_inner(w: &str, langs: u32, query: bool) -> String {
+    if query && fr_abbrev_alt(w, langs).is_some() {
+        return w.to_string();
+    }
     if langs != 0 {
-        let mut hit: Option<&'static str> = None;
-        for_each_abbr_table(langs, |t| {
-            if let Some((_, to)) = t.iter().find(|(from, _)| *from == w) {
-                hit = Some(*to);
-                return false;
-            }
-            true
-        });
+        let mut hit: Option<&'static str> = fr_abbrev_alt(w, langs);
+        if hit.is_none() {
+            for_each_abbr_table(langs, |t| {
+                if let Some((_, to)) = t.iter().find(|(from, _)| *from == w) {
+                    hit = Some(*to);
+                    return false;
+                }
+                true
+            });
+        }
         if let Some(to) = hit {
             return if langs & DE != 0 { umlaut(to) } else { to.to_string() };
         }
@@ -639,8 +660,18 @@ fn normalize_cyrillic_hyphen_abbr(t: &str) -> String {
     out
 }
 
-/// The words of a name or a query, in the index's form.
+/// The words of a name, in the index's form.
 pub fn words(t: &str, langs: u32) -> Vec<String> {
+    words_inner(t, langs, false)
+}
+
+/// The words of a query: as `words`, except a French abbreviation stays as typed (`ch`), with its full form
+/// (`chemin`) added by the search as an alternative, so a typed prefix still matches the names it begins.
+pub fn query_words(t: &str, langs: u32) -> Vec<String> {
+    words_inner(t, langs, true)
+}
+
+fn words_inner(t: &str, langs: u32, query: bool) -> Vec<String> {
     // (full-width digits, dashes between digits, and Japanese block numbers written in kanji)
     let folded = if t.is_ascii() {
         fold(t)
@@ -652,7 +683,7 @@ pub fn words(t: &str, langs: u32) -> Vec<String> {
     let mut out = Vec::new();
     for w in folded.split(' ').filter(|w| !w.is_empty()) {
         if w.is_ascii() || !w.chars().any(is_ngram_script) {
-            out.push(canon(w, langs));
+            out.push(canon_inner(w, langs, query));
             continue;
         }
         // runs of a script without spaces become overlapping pairs; the rest stay words
@@ -666,7 +697,7 @@ pub fn words(t: &str, langs: u32) -> Vec<String> {
             }
             let run = &chars[i..j];
             if !ng {
-                out.push(canon(&run.iter().collect::<String>(), langs));
+                out.push(canon_inner(&run.iter().collect::<String>(), langs, query));
             } else if run.len() == 1 {
                 out.push(run[0].to_string());
             } else {
@@ -1766,6 +1797,17 @@ mod tests {
         assert_eq!(strip_country_qualifier("UK"), None);
         assert_eq!(strip_country_qualifier(", UK"), None);
         assert_eq!(strip_country_qualifier("Berlin, DE"), None);
+    }
+    #[test]
+    fn french_abbreviations_stay_typed_in_a_query() {
+        // the index expands them, a query keeps the typed prefix and expands alongside it (#49)
+        assert_eq!(words("Ch. des Pins", FR), vec!["chemin", "des", "pins"]);
+        assert_eq!(query_words("Ch des Pins", FR), vec!["ch", "des", "pins"]);
+        assert_eq!(fr_abbrev_alt("ch", FR), Some("chemin"));
+        assert_eq!(fr_abbrev_alt("imp", FR), Some("impasse"));
+        assert_eq!(fr_abbrev_alt("chemin", FR), None);
+        assert_eq!(fr_abbrev_alt("ch", DE), None);
+        assert_eq!(query_words("Chur", DE | FR | IT), vec!["chur"]);
     }
     #[test]
     fn scripts_without_spaces() {

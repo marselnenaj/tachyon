@@ -343,6 +343,13 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
             x.ids.push((i, 0.999));
         }
     }
+    // A French abbreviation as typed (`ch`): its full form (`chemin`) alongside the literal word, whose
+    // prefix range below still reaches the towns it begins (`7000 Ch` is Chur as well as a chemin) (#49).
+    if let Some(alt) = text::fr_abbrev_alt(w, langs) {
+        if let Some(i) = dict.find(alt) {
+            x.ids.push((i, 0.999));
+        }
+    }
     if prefix {
         x.range = dict.prefix_range(w);
         for alt in text::prefix_alts(w, langs) {
@@ -645,16 +652,16 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u32) -> (std::rc::Rc<Ve
 fn split_words_at(q: &str, comma_at: Option<usize>, langs: u32) -> (Vec<String>, Option<usize>) {
     match comma_at {
         Some(at) => {
-            let mut w = text::words(&q[..at], langs);
+            let mut w = text::query_words(&q[..at], langs);
             let cw = w.len();
-            w.extend(text::words(&q[at..], langs));
+            w.extend(text::query_words(&q[at..], langs));
             (w, Some(cw))
         }
-        None => (text::words(q, langs), None),
+        None => (text::query_words(q, langs), None),
     }
 }
 
-/// `text::words`, remembered for the current query of this thread.
+/// `text::query_words`, remembered for the current query of this thread.
 pub fn words_of(q: &str, langs: u32) -> std::rc::Rc<Vec<String>> {
     words_cached(q, None, langs).0
 }
@@ -668,7 +675,11 @@ enum SplitMode {
     UnknownOnly,
 }
 
-fn word_in_dict(dict: crate::format::Fc<'_>, w: &str, prefix: bool) -> bool {
+fn word_in_dict(dict: crate::format::Fc<'_>, w: &str, prefix: bool, langs: u32) -> bool {
+    // a French abbreviation as typed (`ch`) is known through its full form (`chemin`) in the index
+    if text::fr_abbrev_alt(w, langs).is_some_and(|alt| dict.find(alt).is_some()) {
+        return true;
+    }
     if prefix {
         let (a, b) = dict.prefix_range(w);
         b > a
@@ -704,18 +715,18 @@ fn split_compound_words<'a>(
         match mode {
             SplitMode::Exact => {
                 if let Some((stem, suffix)) = text::split_suffix(w, langs) {
-                    if dict.find(stem).is_some() && word_in_dict(dict, suffix, is_last) {
+                    if dict.find(stem).is_some() && word_in_dict(dict, suffix, is_last, langs) {
                         parts[i] = Some((stem, suffix));
                         extra += 1;
                         continue;
                     }
                 }
-                if !word_in_dict(dict, w, is_last) {
+                if !word_in_dict(dict, w, is_last, langs) {
                     return None;
                 }
             }
             SplitMode::UnknownOnly => {
-                if !word_in_dict(dict, w, is_last) {
+                if !word_in_dict(dict, w, is_last, langs) {
                     if let Some((stem, suffix)) = text::split_suffix(w, langs) {
                         parts[i] = Some((stem, suffix));
                         extra += 1;
@@ -1027,7 +1038,8 @@ fn without_words(
     }
     let dict = s.dict();
     let prefix_at = |i: usize| last_text && i == n - 1;
-    let (unknown, known): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !word_in_dict(dict, words[i], prefix_at(i)));
+    let (unknown, known): (Vec<usize>, Vec<usize>) =
+        (0..n).partition(|&i| !word_in_dict(dict, words[i], prefix_at(i), s.effective_langs()));
     let (mut runs, mut scored) = (0, 0);
     for extra in 0..=MAX_LEFT_OUT {
         let out = unknown.len() + extra;
@@ -1174,7 +1186,10 @@ fn run(
     let nt = words.len();
     let mut kind_mask = 0u32;
     for (i, &w) in words.iter().enumerate().take(32) {
-        if text::is_street_kind(w, langs) || s.is_custom_synonym_target(w) {
+        if text::is_street_kind(w, langs)
+            || text::fr_abbrev_alt(w, langs).is_some_and(|alt| text::is_street_kind(alt, langs))
+            || s.is_custom_synonym_target(w)
+        {
             kind_mask |= 1 << i;
         }
     }
@@ -1823,7 +1838,9 @@ fn run(
                     return false;
                 }
                 let aw = text::words(s.strs().get(sid, buf), langs);
-                !aw.is_empty() && aw.len() <= nt && aw.iter().all(|w| words.iter().any(|qw| qw == w))
+                !aw.is_empty()
+                    && aw.len() <= nt
+                    && aw.iter().all(|w| words.iter().any(|qw| qw == w || text::fr_abbrev_alt(qw, langs) == Some(w.as_str())))
             };
             let mut alt_buf = String::new();
             let mut matched_translated = matches_full(e.name_en, &mut alt_buf);
@@ -2234,7 +2251,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         let qk = (is_de && qw.len() >= 4).then(|| text::koeln(qw));
         let qtr = text::translit(qw);
         for (prio, field, tw) in &field_words {
-            let cand = if tw == qw {
+            let cand = if tw == qw || text::fr_abbrev_alt(qw, langs) == Some(tw.as_str()) {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
             } else if allow_prefix && tw.len() > qw.len() && tw.starts_with(qw) {
                 Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })

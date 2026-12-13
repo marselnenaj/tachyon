@@ -622,7 +622,11 @@ impl World {
             // Skip house numbers when the query also has text words; for numeric-only queries (e.g. postcode
             // prefixes like "949" or "800"), check the shard's dictionary so only shards that index them are asked.
             let skip_digits = words.iter().any(|w| !w.as_bytes()[0].is_ascii_digit());
-            let is_kind = |w: &str| crate::text::is_street_kind(w, langs) || s.is_custom_synonym_target(w);
+            let is_kind = |w: &str| {
+                crate::text::is_street_kind(w, langs)
+                    || crate::text::fr_abbrev_alt(w, langs).is_some_and(|alt| crate::text::is_street_kind(alt, langs))
+                    || s.is_custom_synonym_target(w)
+            };
             let skip_kind = n >= 2 && words.iter().any(|w| !w.as_bytes()[0].is_ascii_digit() && !is_kind(w));
             let may_have = words.iter().enumerate().all(|(k, w)| {
                 (skip_digits && w.as_bytes()[0].is_ascii_digit())
@@ -637,6 +641,7 @@ impl World {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
                     || crate::text::directional_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
+                    || crate::text::fr_abbrev_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
             });
             if !may_have {
                 continue;
@@ -686,7 +691,10 @@ impl World {
                         }
                     }
                 }
-                if let Some(alt_id) = crate::text::directional_alt(w, langs).and_then(|alt| dict.find(alt)) {
+                if let Some(alt_id) = crate::text::directional_alt(w, langs)
+                    .or_else(|| crate::text::fr_abbrev_alt(w, langs))
+                    .and_then(|alt| dict.find(alt))
+                {
                     score_range(alt_id, alt_id + 1);
                     continue;
                 }
