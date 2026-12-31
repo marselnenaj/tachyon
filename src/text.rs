@@ -173,6 +173,167 @@ const HALFWIDTH_KANA: [char; 56] = [
 
 const APOSTROPHES: [char; 6] = ['\'', '`', '\u{2bb}', '\u{2bc}', '\u{2018}', '\u{2019}'];
 
+// Packed NFD data for U+00C0..=U+00FF: the high 16 bits hold the base letter
+// and the low 16 bits hold the combining mark. A zero entry means no decomposition.
+const LATIN1_NFD: [u32; 64] = [
+    0x410300, 0x410301, 0x410302, 0x410303, 0x410308, 0x41030a, 0x000000, 0x430327, 0x450300, 0x450301, 0x450302, 0x450308, 0x490300,
+    0x490301, 0x490302, 0x490308, 0x000000, 0x4e0303, 0x4f0300, 0x4f0301, 0x4f0302, 0x4f0303, 0x4f0308, 0x000000, 0x000000, 0x550300,
+    0x550301, 0x550302, 0x550308, 0x590301, 0x000000, 0x000000, 0x610300, 0x610301, 0x610302, 0x610303, 0x610308, 0x61030a, 0x000000,
+    0x630327, 0x650300, 0x650301, 0x650302, 0x650308, 0x690300, 0x690301, 0x690302, 0x690308, 0x000000, 0x6e0303, 0x6f0300, 0x6f0301,
+    0x6f0302, 0x6f0303, 0x6f0308, 0x000000, 0x000000, 0x750300, 0x750301, 0x750302, 0x750308, 0x790301, 0x000000, 0x790308,
+];
+
+// Decomposition base for hiragana U+3041..=U+3096, indexed by codepoint - 0x3041.
+// A zero entry means the character has no canonical decomposition.
+const HIRAGANA_BASE: [u32; 86] = [
+    0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x0304b, 0x00000, 0x0304d, 0x00000,
+    0x0304f, 0x00000, 0x03051, 0x00000, 0x03053, 0x00000, 0x03055, 0x00000, 0x03057, 0x00000, 0x03059, 0x00000, 0x0305b, 0x00000, 0x0305d,
+    0x00000, 0x0305f, 0x00000, 0x03061, 0x00000, 0x00000, 0x03064, 0x00000, 0x03066, 0x00000, 0x03068, 0x00000, 0x00000, 0x00000, 0x00000,
+    0x00000, 0x00000, 0x0306f, 0x0306f, 0x00000, 0x03072, 0x03072, 0x00000, 0x03075, 0x03075, 0x00000, 0x03078, 0x03078, 0x00000, 0x0307b,
+    0x0307b, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000,
+    0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x00000, 0x03046, 0x00000, 0x00000,
+];
+
+/// Append one character to the folded output, applying transliteration rules
+/// and collapsing separators to single spaces.
+#[inline]
+fn fold_put(c: char, out: &mut String) {
+    let u = c as u32;
+    if u < 0x80 {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with(' ') && !out.is_empty() {
+            out.push(' ');
+        }
+        return;
+    }
+    // (Taiwan writes both); keep this before the CJK range check below.
+    if c == '臺' {
+        out.push('台');
+        return;
+    }
+    if matches!(
+        u,
+        0x0400..=0x047F | 0x0490..=0x052F | 0x3041..=0x3096 | 0x30A1..=0x30FA | 0x30FD..=0x30FF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3
+    ) {
+        out.push(c);
+        return;
+    }
+    match c {
+        'ß' => out.push_str("ss"),
+        'æ' => out.push_str("ae"),
+        'œ' => out.push_str("oe"),
+        'þ' => out.push_str("th"),
+        'ø' => out.push('o'),
+        'ł' => out.push('l'),
+        'đ' | 'ð' => out.push('d'),
+        'ı' => out.push('i'),
+        // (Azerbaijani, which people type as e)
+        'ə' => out.push('e'),
+        'ħ' => out.push('h'),
+        'ŧ' => out.push('t'),
+        // Arabic and Persian letters written several ways
+        'ى' | 'ی' => out.push('ي'),
+        'ة' => out.push('ه'),
+        'ک' => out.push('ك'),
+        'ـ' => {}
+        // Greek final sigma
+        'ς' => out.push('σ'),
+        c if c.is_alphanumeric() => out.push(c),
+        // marks that belong to the letter in Indic and South-East Asian scripts (exclude Unicode variation selectors)
+        c if c as u32 >= 0x900 && !matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF) && is_combining_mark(c) => out.push(c),
+        _ => {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ')
+            }
+        }
+    }
+}
+
+/// Fast path for characters whose lowercase mapping is a single character.
+/// Returns None for characters outside these ranges; the caller then uses
+/// char::to_lowercase(), which also handles expansions such as U+0130.
+#[inline]
+fn fold_fast_lower(c: char) -> Option<char> {
+    let u = c as u32;
+    match u {
+        0x41..=0x5A => Some((u + 32) as u8 as char),
+        0xC0..=0xD6 | 0xD8..=0xDE => char::from_u32(u + 32),
+        0xDF..=0xFF => Some(c),
+        0x391..=0x3A1 | 0x3A3..=0x3AB => char::from_u32(u + 32),
+        0x410..=0x42F => char::from_u32(u + 32),
+        0x400..=0x40F => char::from_u32(u + 80),
+        0x430..=0x45F => Some(c),
+        0x3041..=0x3096 | 0x30A1..=0x30FA | 0xFF66..=0xFF9D => Some(c),
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3 => Some(c),
+        _ => None,
+    }
+}
+
+/// Fold one lowercased character. Latin-1, basic Cyrillic, kana, and CJK use
+/// table lookups and direct range checks. Characters below U+0900 and in
+/// U+1E00..=U+1FFF use NFD decomposition; all others go to fold_put().
+#[inline]
+fn fold_char(c: char, out: &mut String) {
+    // Japanese as typed on any keyboard: full-width letters and digits as plain ones, full- and half-width
+    // katakana as hiragana, voiced marks and the long-vowel bar dropped (が as か, タワー and ﾀﾜｰ as たわ)
+    if matches!(c as u32, 0xFF9E | 0xFF9F) {
+        return;
+    }
+    let c = match c as u32 {
+        0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        0x3000 | 0xFF65 => ' ',
+        0x30A1..=0x30F6 => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+        0xFF66..=0xFF9D => HALFWIDTH_KANA[(c as u32 - 0xFF66) as usize],
+        _ => c,
+    };
+    if c == 'ー' || c == '〒' {
+        return;
+    }
+    let u = c as u32;
+    if matches!(u, 0x3041..=0x3096) {
+        let b = HIRAGANA_BASE[(u - 0x3041) as usize];
+        if b != 0 {
+            fold_put(char::from_u32(b).unwrap_or(c), out);
+        } else {
+            fold_put(c, out);
+        }
+        return;
+    }
+    if u < 0x80 {
+        fold_put(c, out);
+        return;
+    }
+    if matches!(u, 0xC0..=0xFF) {
+        let packed = LATIN1_NFD[(u - 0xC0) as usize];
+        if packed != 0 {
+            fold_put(char::from_u32(packed >> 16).unwrap_or(c), out);
+        } else {
+            fold_put(c, out);
+        }
+        return;
+    }
+    if matches!(u, 0x430..=0x44F) {
+        // й decomposes to и plus a breve; the breve is dropped.
+        fold_put(if u == 0x439 { 'и' } else { c }, out);
+        return;
+    }
+    if matches!(u, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3) {
+        fold_put(c, out);
+        return;
+    }
+    if u < 0x900 || matches!(u, 0x1E00..=0x1FFF) {
+        // Latin (Vietnamese too), Greek, Cyrillic, Hebrew, Arabic: decomposed, the accents and vowel points dropped
+        for d in std::iter::once(c).nfd() {
+            if !is_combining_mark(d) {
+                fold_put(d, out);
+            }
+        }
+    } else {
+        fold_put(c, out);
+    }
+}
+
 /// Lower case, accents off, anything but letters and digits a space, single spaces.
 pub fn fold(t: &str) -> String {
     if t.is_ascii() {
@@ -193,71 +354,14 @@ pub fn fold(t: &str) -> String {
         return out;
     }
     let mut out = String::with_capacity(t.len());
-    let put = |c: char, out: &mut String| match c {
-        'ß' => out.push_str("ss"),
-        'æ' => out.push_str("ae"),
-        'œ' => out.push_str("oe"),
-        'þ' => out.push_str("th"),
-        'ø' => out.push('o'),
-        'ł' => out.push('l'),
-        'đ' | 'ð' => out.push('d'),
-        'ı' => out.push('i'),
-        // (Azerbaijani, which people type as e)
-        'ə' => out.push('e'),
-        // (Taiwan writes both)
-        '臺' => out.push('台'),
-        'ħ' => out.push('h'),
-        'ŧ' => out.push('t'),
-        // Arabic and Persian letters written several ways
-        'ى' | 'ی' => out.push('ي'),
-        'ة' => out.push('ه'),
-        'ک' => out.push('ك'),
-        'ـ' => {}
-        // Greek final sigma
-        'ς' => out.push('σ'),
-        c if c.is_alphanumeric() => out.push(c),
-        // marks that belong to the letter in Indic and South-East Asian scripts (exclude Unicode variation selectors)
-        c if c as u32 >= 0x900 && !matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF) && is_combining_mark(c) => out.push(c),
-        _ => {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ')
-            }
-        }
-    };
-    for c in t.chars().flat_map(char::to_lowercase) {
-        // Japanese as typed on any keyboard: full-width letters and digits as plain ones, full- and half-width
-        // katakana as hiragana, voiced marks and the long-vowel bar dropped (が as か, タワー and ﾀﾜｰ as たわ)
-        if matches!(c as u32, 0xFF9E | 0xFF9F) {
-            continue;
-        }
-        let c = match c as u32 {
-            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            0x3000 | 0xFF65 => ' ',
-            0x30A1..=0x30F6 => char::from_u32(c as u32 - 0x60).unwrap_or(c),
-            0xFF66..=0xFF9D => HALFWIDTH_KANA[(c as u32 - 0xFF66) as usize],
-            _ => c,
-        };
-        if c == 'ー' || c == '〒' {
-            continue;
-        }
-        if matches!(c as u32, 0x3041..=0x3096) {
-            if let Some(base) = std::iter::once(c).nfd().next() {
-                put(base, &mut out);
-            }
-            continue;
-        }
-        let c = if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c };
-        if c.is_ascii() {
-            put(c, &mut out);
-        } else if (c as u32) < 0x900 || matches!(c as u32, 0x1E00..=0x1FFF) {
-            // Latin (Vietnamese too), Greek, Cyrillic, Hebrew, Arabic: decomposed, the accents and vowel points dropped
-            for d in std::iter::once(c).nfd() {
-                if !is_combining_mark(d) {
-                    put(d, &mut out);
+    for c in t.chars() {
+        match fold_fast_lower(c) {
+            Some(l) => fold_char(l, &mut out),
+            None => {
+                for l in c.to_lowercase() {
+                    fold_char(l, &mut out);
                 }
             }
-        } else {
-            put(c, &mut out);
         }
     }
     while out.ends_with(' ') {
@@ -5210,6 +5314,110 @@ mod tests {
         let p_de = parse_for("Hauptstraße 3/246, Wien", PostcodeMode::Default);
         assert_eq!(p_de.nums, vec![("3246".to_string(), 1)]);
     }
+    // Pre-optimization fold implementation; reference for the exhaustive scalar test.
+    fn fold_reference(t: &str) -> String {
+        if t.is_ascii() {
+            let mut out = String::with_capacity(t.len());
+            let mut prev_space = true;
+            for b in t.bytes() {
+                if b.is_ascii_alphanumeric() {
+                    out.push(b.to_ascii_lowercase() as char);
+                    prev_space = false;
+                } else if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            return out;
+        }
+        let mut out = String::with_capacity(t.len());
+        let put = |c: char, out: &mut String| match c {
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            'ø' => out.push('o'),
+            'ł' => out.push('l'),
+            'đ' | 'ð' => out.push('d'),
+            'ı' => out.push('i'),
+            'ə' => out.push('e'),
+            '臺' => out.push('台'),
+            'ħ' => out.push('h'),
+            'ŧ' => out.push('t'),
+            'ى' | 'ی' => out.push('ي'),
+            'ة' => out.push('ه'),
+            'ک' => out.push('ك'),
+            'ـ' => {}
+            'ς' => out.push('σ'),
+            c if c.is_alphanumeric() => out.push(c),
+            c if c as u32 >= 0x900 && !matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF) && is_combining_mark(c) => out.push(c),
+            _ => {
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ')
+                }
+            }
+        };
+        for c in t.chars().flat_map(char::to_lowercase) {
+            if matches!(c as u32, 0xFF9E | 0xFF9F) {
+                continue;
+            }
+            let c = match c as u32 {
+                0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                0x3000 | 0xFF65 => ' ',
+                0x30A1..=0x30F6 => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+                0xFF66..=0xFF9D => HALFWIDTH_KANA[(c as u32 - 0xFF66) as usize],
+                _ => c,
+            };
+            if c == 'ー' || c == '〒' {
+                continue;
+            }
+            if matches!(c as u32, 0x3041..=0x3096) {
+                if let Some(base) = std::iter::once(c).nfd().next() {
+                    put(base, &mut out);
+                }
+                continue;
+            }
+            let c = if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c };
+            if c.is_ascii() {
+                put(c, &mut out);
+            } else if (c as u32) < 0x900 || matches!(c as u32, 0x1E00..=0x1FFF) {
+                for d in std::iter::once(c).nfd() {
+                    if !is_combining_mark(d) {
+                        put(d, &mut out);
+                    }
+                }
+            } else {
+                put(c, &mut out);
+            }
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    #[test]
+    fn fold_matches_reference_for_every_scalar() {
+        let mut count = 0usize;
+        let mut first = Vec::new();
+        for cp in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(cp) else { continue };
+            let input = c.to_string();
+            let actual = fold(&input);
+            let expected = fold_reference(&input);
+            if actual != expected {
+                count += 1;
+                if first.len() < 20 {
+                    first.push((format!("U+{cp:04X}"), actual, expected));
+                }
+            }
+        }
+        assert_eq!(count, 0, "fold diverged for {count} scalar values; first mismatches: {first:?}");
+    }
+
     #[test]
     fn folds() {
         assert_eq!(fold("Mariahilfer Straße 12"), "mariahilfer strasse 12");
@@ -5222,6 +5430,7 @@ mod tests {
         assert_eq!(fold("الْقَاهِرَة"), "القاهره");
         assert_eq!(fold("서울특별시"), "서울특별시");
         assert_eq!(fold("दिल्ली"), "दिल्ली");
+        assert_eq!(fold("臺北市"), "台北市");
         // ASCII fast path handles punctuation, leading/trailing spaces, digits and case identically
         assert_eq!(fold("  --Stephans-Platz 12/A!!  "), "stephans platz 12 a");
         assert_eq!(fold("   "), "");
