@@ -9,6 +9,7 @@
 use crate::search::Query;
 use crate::stage::{self, Stage};
 use crate::world::{Filter, World};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -83,8 +84,13 @@ impl Stats {
     }
 }
 
-fn decode(s: &str) -> String {
+/// Decodes `+` as space and `%XX` as a byte (lossy UTF-8); malformed escapes stay literal.
+/// Returns a borrowed slice when the input contains neither `+` nor `%`.
+fn decode(s: &str) -> Cow<'_, str> {
     let b = s.as_bytes();
+    if !b.iter().any(|&c| c == b'+' || c == b'%') {
+        return Cow::Borrowed(s);
+    }
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -103,9 +109,11 @@ fn decode(s: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
-fn params(query: &str) -> Vec<(String, String)> {
+/// Parses `&`-separated key/value pairs (missing `=` yields an empty value), capped at `MAX_PARAMS`.
+/// Keys and values borrow from `query` unless `decode` must allocate for `+` or `%`.
+fn params(query: &str) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
     query
         .split('&')
         .filter(|x| !x.is_empty())
@@ -222,7 +230,7 @@ impl Drop for FlightGuard<'_> {
 }
 
 /// Collision-free canonical cache key from known query parameters only (length-prefixed).
-fn cache_key(path: &str, ps: &[(String, String)]) -> String {
+fn cache_key(path: &str, ps: &[(Cow<'_, str>, Cow<'_, str>)]) -> String {
     let ep = if path.starts_with("/search") {
         "/search"
     } else if path.starts_with("/structured") {
@@ -819,8 +827,9 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             st.requests.fetch_add(1, Relaxed);
             let t_parse = Instant::now();
             let ps = params(query);
-            let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-            let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+            let get = |k: &str| ps.iter().find(|(x, _)| x.as_ref() == k).map(|(_, v)| v.as_ref());
+            let all =
+                |k: &str| ps.iter().filter(|(x, _)| x.as_ref() == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_ref()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
             let is_nominatim = path.starts_with("/search");
             let structured =
@@ -992,7 +1001,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
         "/reverse" | "/reverse/" | "/reverse.php" => {
             st.requests.fetch_add(1, Relaxed);
             let ps = params(query);
-            let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+            let get = |k: &str| ps.iter().find(|(x, _)| x.as_ref() == k).map(|(_, v)| v.as_ref());
             let rev_format = match get("format") {
                 None | Some("geojson") => "photon",
                 Some("jsonv2") | Some("json") => "jsonv2",
@@ -1013,7 +1022,8 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 return answer(400, "application/json", r#"{"message":"missing lon or lat"}"#.into());
             };
             let radius = f("radius").unwrap_or(1.0).clamp(0.01, 5.0);
-            let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+            let all =
+                |k: &str| ps.iter().filter(|(x, _)| x.as_ref() == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_ref()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
             if let Some(qsf) = get("query_string_filter") {
                 if let Some((fk, fv)) = qsf.split_once(':') {
@@ -2141,6 +2151,98 @@ mod tests {
         assert_eq!(params(&flood).len(), MAX_PARAMS);
     }
 
+    // Pre-optimization decoder, kept as the reference for the Cow fast-path tests.
+    fn decode_reference(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'+' => out.push(b' '),
+                b'%' if i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() => {
+                    match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                        Some(v) => {
+                            out.push(v);
+                            i += 2;
+                        }
+                        None => out.push(b'%'),
+                    }
+                }
+                c => out.push(c),
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn decode_matches_reference_for_escapes_and_malformed_input() {
+        let cases = [
+            "",
+            "plain",
+            "Wien%20Strase",
+            "a+b",
+            "%20",
+            "%2f",
+            "%2F",
+            "%",
+            "%2",
+            "%G1",
+            "%+1",
+            "%2G",
+            "%C3%A9",
+            "%FF",
+            "%00",
+            "a%20b+c%2Bd",
+        ];
+        for s in cases {
+            assert_eq!(decode(s).as_ref(), decode_reference(s), "input {s:?}");
+        }
+        for b in 0u8..=255 {
+            for s in [format!("%{b:02x}"), format!("%{b:02X}")] {
+                assert_eq!(decode(&s).as_ref(), decode_reference(&s), "input {s:?}");
+            }
+        }
+        let alphabet = ['%', '+', '0', '9', 'A', 'F', 'G', 'a', 'f', ' ', 'x'];
+        for &a in &alphabet {
+            for &b in &alphabet {
+                let s: String = [a, b].iter().collect();
+                assert_eq!(decode(&s).as_ref(), decode_reference(&s), "input {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_borrows_plain_input_and_owns_decoded_input() {
+        assert!(matches!(decode(""), Cow::Borrowed("")));
+        assert!(matches!(decode("Wien"), Cow::Borrowed("Wien")));
+        assert!(matches!(decode("Wien%20Strase"), Cow::Owned(_)));
+        assert!(matches!(decode("a+b"), Cow::Owned(_)));
+        assert_eq!(decode("Wien%20Strase").as_ref(), "Wien Strase");
+    }
+
+    #[test]
+    fn params_preserve_values_and_borrow_plain_parts() {
+        let ps = params("q=Wien&limit=3&flag&empty=&a=b=c&plus=a+b&%71=v");
+        assert_eq!(ps.len(), 7);
+        assert!(matches!(&ps[0].0, Cow::Borrowed("q")));
+        assert!(matches!(&ps[0].1, Cow::Borrowed("Wien")));
+        assert_eq!(ps[1].0.as_ref(), "limit");
+        assert_eq!(ps[1].1.as_ref(), "3");
+        assert_eq!(ps[2].0.as_ref(), "flag");
+        assert_eq!(ps[2].1.as_ref(), "");
+        assert_eq!(ps[3].0.as_ref(), "empty");
+        assert_eq!(ps[3].1.as_ref(), "");
+        assert_eq!(ps[4].0.as_ref(), "a");
+        assert_eq!(ps[4].1.as_ref(), "b=c");
+        assert_eq!(ps[5].0.as_ref(), "plus");
+        assert_eq!(ps[5].1.as_ref(), "a b");
+        assert!(matches!(&ps[5].1, Cow::Owned(_)));
+        assert_eq!(ps[6].0.as_ref(), "q");
+        assert_eq!(ps[6].1.as_ref(), "v");
+        assert!(matches!(&ps[6].0, Cow::Owned(_)));
+    }
+
     #[test]
     fn reads_the_session() {
         assert_eq!(session_of("/api?q=wien&session=42"), Some(42));
@@ -2279,7 +2381,7 @@ mod tests {
 
         // 6. bad_geo_params rejects out-of-range coords on /search
         let ps = params("q=Berlin&lon=1e10&lat=50");
-        let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+        let get = |k: &str| ps.iter().find(|(x, _)| x.as_ref() == k).map(|(_, v)| v.as_ref());
         assert!(bad_geo_params(&get).is_some());
     }
 
