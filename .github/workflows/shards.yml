@@ -93,6 +93,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     permissions:
       contents: read
@@ -225,14 +226,14 @@ jobs:
           download_resumable() {
             url="$1"
             out="$2"
-            for attempt in 1 2 3 4 5 6 7 8; do
-              if curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - -A "$UA" --connect-timeout 30 --speed-limit 10000 --speed-time 60 "$url" -o "$out"; then
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              if curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - -A "$UA" --connect-timeout 30 --speed-limit 150000 --speed-time 90 "$url" -o "$out"; then
                 return 0
               fi
-              echo "Download attempt $attempt for $out interrupted, resuming in 15s..." >&2
+              echo "Download attempt $attempt for $out interrupted or throttled, resuming in 15s..." >&2
               sleep 15
             done
-            echo "Failed to download $url after 8 attempts" >&2
+            echo "Failed to download $url after 12 attempts" >&2
             return 1
           }
 

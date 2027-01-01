@@ -381,6 +381,63 @@ fn prefix_score(typed: f32, len: f32) -> f32 {
     short + t * (long - short)
 }
 
+/// How many typos a word may have.
+fn max_typos(nchars: usize) -> usize {
+    if nchars <= 7 {
+        1
+    } else {
+        2
+    }
+}
+
+/// The words of the dictionary one to `maxd` typos away from `w`, the first letter taken as right.
+fn words_near(s: &Shard, w: &str, maxd: usize, passed: &mut Vec<u32>, mut found: impl FnMut(u32, usize)) {
+    let Some(first) = w.chars().next() else { return };
+    let nchars = w.chars().count();
+    let dict = s.dict();
+    let (qm, qp) = (text::mask(w), text::pairs(w));
+    let (masks, lens, pairs) = (s.masks(), s.lens(), s.pairs());
+    let (lo, hi) = dict.prefix_range(&w[..first.len_utf8()]);
+    // (the lengths first: a byte a word, and most words are too short or too long; then the letters and the
+    // pairs: a word of the same letters in another order passes the letters, the pairs and the distance decide)
+    let (lo_len, hi_len) = (nchars.saturating_sub(maxd) as u8, (nchars + maxd).min(255) as u8);
+    passed.clear();
+    match masks {
+        Masks::Wide(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm, qp, maxd, passed),
+        Masks::Folded(m) => {
+            scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, text::fold_mask(qm) as u64, qp, maxd, passed)
+        }
+    }
+    let mut buf = String::new();
+    dict.walk(passed, &mut buf, |i, word| {
+        if let Some(d) = text::word_distance(w, word, maxd).filter(|&d| d > 0) {
+            found(i, d);
+        }
+    });
+}
+
+/// The dictionary words that `w` may be a misspelling of, for choosing the shards to ask; a word too short or a
+/// number has none. Capped to at most 16 highest-posting-weight word IDs so downstream `place_weight` checks
+/// stay strictly bounded even on 2-edit scans over large dictionaries.
+pub(crate) fn misspelling_of(s: &Shard, w: &str) -> Vec<u32> {
+    const MAX_SCAN: usize = 256;
+    const MAX_OUT: usize = 16;
+    let nchars = w.chars().count();
+    let mut out = Vec::new();
+    if (4..64).contains(&nchars) && !w.starts_with(char::is_numeric) {
+        words_near(s, w, max_typos(nchars), &mut Vec::new(), |i, _| {
+            if out.len() < MAX_SCAN {
+                out.push(i);
+            }
+        });
+        if out.len() > MAX_OUT {
+            out.select_nth_unstable_by(MAX_OUT, |&a, &b| s.post_bytes(b, b + 1).cmp(&s.post_bytes(a, a + 1)));
+            out.truncate(MAX_OUT);
+        }
+    }
+    out
+}
+
 /// `strict`: in a query of several words, a word that is in use as typed is left as typed.
 fn expand(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> Expansion {
     let t_all = std::time::Instant::now();
@@ -486,7 +543,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
         }
     }
     if typos && (4..64).contains(&nchars) && !first.is_numeric() && !common {
-        let maxd = if nchars <= 7 { 1 } else { 2 };
+        let maxd = max_typos(nchars);
         let qm = text::mask(w);
         let qm_folded = text::fold_mask(qm) as u64;
         let qp = text::pairs(w);
@@ -494,21 +551,8 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
         let (lo, hi) = dict.prefix_range(&w[..first.len_utf8()]);
         let mut buf = String::new();
         let t_scan = std::time::Instant::now();
-        // (the lengths first: a byte a word, and most words are too short or too long; then the letters and the
-        // pairs: a word of the same letters in another order passes the letters, the pairs and the distance decide)
-        let (lo_len, hi_len) = (nchars.saturating_sub(maxd) as u8, (nchars + maxd).min(255) as u8);
         let mut passed: Vec<u32> = Vec::new();
-        match masks {
-            Masks::Wide(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm, qp, maxd, &mut passed),
-            Masks::Folded(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm_folded, qp, maxd, &mut passed),
-        }
-        dict.walk(&passed, &mut buf, |i, word| {
-            if let Some(d) = text::word_distance(w, word, maxd) {
-                if d > 0 {
-                    x.ids.push((i, 0.85 - 0.15 * d as f32));
-                }
-            }
-        });
+        words_near(s, w, maxd, &mut passed, |i, d| x.ids.push((i, 0.85 - 0.15 * d as f32)));
         // For 7-char words (`belcour` -> `bellecour`, `catrine` -> `catherine`), also match pure 2-letter
         // deletions onto 9-char words: every character of `w` must appear in order in `word`, so `(m & qm) == qm`
         // rejects >99.9% of candidates in one bitwise check without opening noisy 2-edit substitutions (#76).
@@ -1023,8 +1067,41 @@ fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: b
         }
         None => (text::words_query(q, langs, preserve_last), None),
     };
+    let cw = leave_out_pairs(&mut w, cw);
     let cw = keep_numbers(&mut w, cw);
     (w, cw)
+}
+
+/// The pairs of a name without spaces overlap ("กร", "รุ", "ุง"), so of a query with more than `MAX_WORDS` words every
+/// other one can go and each character is still asked for: the town of a long street's name, and the street behind a
+/// long town's ("กรุงเทพมหานคร, ถนนนางลิ้นจี่"), would be cut off otherwise.
+fn leave_out_pairs(w: &mut Vec<String>, comma_word: Option<usize>) -> Option<usize> {
+    let more = w.len().saturating_sub(MAX_WORDS);
+    if more == 0 {
+        return comma_word;
+    }
+    let is_pair = |t: &str| t.chars().count() > 1 && t.chars().all(text::is_ngram_script);
+    let overlap = |a: &str, b: &str| is_pair(a) && is_pair(b) && a.chars().next_back() == b.chars().next();
+    let mut spare: Vec<usize> = Vec::new();
+    for i in 1..w.len() - 1 {
+        if Some(i) != comma_word
+            && Some(i + 1) != comma_word
+            && spare.last() != Some(&(i - 1))
+            && overlap(&w[i - 1], &w[i])
+            && overlap(&w[i], &w[i + 1])
+        {
+            spare.push(i);
+        }
+    }
+    let n = spare.len();
+    // (spread over the query when not all of them have to go)
+    let mut out: Vec<usize> = if n > more { (0..more).map(|k| spare[k * n / more]).collect() } else { spare };
+    let before = |c: usize| c - out.iter().filter(|&&i| i < c).count();
+    let comma_word = comma_word.map(before);
+    while let Some(i) = out.pop() {
+        w.remove(i);
+    }
+    comma_word
 }
 
 /// A long Thai or Khmer name alone can be more pairs than `MAX_WORDS`, and then the number that tells its lanes
@@ -1363,7 +1440,185 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
     strip(out)
 }
 
-fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> (Vec<RankedHit>, bool, bool, bool) {
+/// A shard's hits, whether they have every word, whether words were misspelled, and whether an exact search was enough.
+type ShardAnswer = (Vec<RankedHit>, bool, bool, bool);
+
+fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> ShardAnswer {
+    if s.meta.cc != "jp" || !p.q.contains(|c: char| c.is_numeric()) {
+        return search_shard_read_named(s, shard, p, memo, pass);
+    }
+    let q = text::normalize_numbers(&p.q);
+    let chome_alt = crate::asia::with_chome(&q);
+    // When `with_chome` rewrites the query into two sub-searches, upgrade `Pass2` to `Full` on both so neither
+    // sub-search skips Phase A when the other triggered Pass 2.
+    let eff_pass = if pass == SearchPass::Pass2 && chome_alt.is_some() { SearchPass::Full } else { pass };
+    let out = search_shard_read_in_prefecture(s, shard, p, memo, eff_pass);
+    let Some((written, typed)) = chome_alt else { return out };
+    // The map has "浜脇" with the number "2-1-13" as well as "浜脇二丁目" with "1-13"
+    let is_typed = |h: &RankedHit| {
+        h.hit.is_street_house() && s.num(&s.ent(h.hit.ent), h.hit.num).is_some_and(|(n, ..)| text::normalize_numbers(&n) == typed)
+    };
+    if out.0.first().is_some_and(is_typed) {
+        return out;
+    }
+    let chome = search_shard_read_in_prefecture(s, shard, &Query { q: written, ..p.clone() }, memo, eff_pass);
+    let exact_done = out.3 && chome.3;
+    if pass == SearchPass::ExactOnly && !exact_done {
+        return (Vec::new(), false, false, false);
+    }
+    if chome.1 && !chome.0.is_empty() {
+        (chome.0, chome.1, chome.2, exact_done)
+    } else {
+        (out.0, out.1, out.2, exact_done)
+    }
+}
+
+/// The address register of Japan has no prefectures, so "島根県浜田市竹迫町1901" is only the town for it and
+/// "浜田市竹迫町1901" the house. Cities of the same name are told apart by where the town is.
+fn search_shard_read_in_prefecture(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> ShardAnswer {
+    let rest = crate::asia::without_prefecture(&p.q);
+    let eff_pass = if pass == SearchPass::Pass2 && rest.is_some() { SearchPass::Full } else { pass };
+    let out = search_shard_read_as_address(s, shard, p, memo, eff_pass);
+    let house = |h: &RankedHit| h.hit.is_street_house() || (h.flags & HF_EXACT_HOUSE) != 0;
+    let Some(town) = out.0.first().filter(|h| !house(h)).map(|h| h.hit) else { return out };
+    let Some(rest) = rest else { return out };
+    let more = Query { q: rest.to_string(), limit: if p.limit == 0 { 0 } else { p.limit.max(8) }, ..p.clone() };
+    let mut hits = search_shard_read_as_address(s, shard, &more, memo, eff_pass);
+    let exact_done = out.3 && hits.3;
+    if pass == SearchPass::ExactOnly && !exact_done {
+        return (Vec::new(), false, false, false);
+    }
+    let at = |v: i32| v as f64 / s.unit();
+    let typed_compact: String = text::normalize_numbers(rest).chars().filter(|c| !c.is_whitespace()).collect();
+    let is_named = |h: &RankedHit| {
+        s.str(s.ent(h.hit.ent).name).is_some_and(|n| {
+            let n = text::normalize_numbers(&n);
+            let stripped = n.trim_start_matches("大字");
+            !stripped.is_empty() && typed_compact.contains(stripped)
+        })
+    };
+    hits.0.retain(|h| house(h) && metres(at(town.x), at(town.y), at(h.hit.x), at(h.hit.y)) < SAME_TOWN && (hits.1 || is_named(h)));
+    if hits.0.is_empty() {
+        return (out.0, out.1, out.2, exact_done);
+    }
+    hits.1 = true;
+    hits.3 = exact_done;
+    hits.0.truncate(p.limit);
+    hits
+}
+
+/// How far a house may be from the middle of its town, in metres.
+const SAME_TOWN: f64 = 30_000.0;
+
+fn search_shard_read_named(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> ShardAnswer {
+    if !has_numbered_names(&s.meta.cc) || !p.q.contains(|c: char| c.is_numeric()) {
+        return search_shard_read_as_address(s, shard, p, memo, pass);
+    }
+    // "Jalan 18/2, Petaling Jaya" and "Simpang 50, Gadong" are streets. The number read as a house is on any "Jalan" or
+    // "Simpang" of the town, so unless the house is on a street that the query names, a street or an object that has the
+    // number in its name and every other word of the query comes first.
+    let named = text::PostcodeMode::Named;
+    let (read, read_named) = (parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q)), parse_of(&p.q, named));
+    let differs = read.nums != read_named.nums || read.text != read_named.text;
+    let eff_pass = if pass == SearchPass::Pass2 && differs { SearchPass::Full } else { pass };
+    let out = search_shard_read_as_address(s, shard, p, memo, eff_pass);
+    if !differs || is_named_house(s, p, &read, out.0.first()) {
+        return out;
+    }
+    let langs = s.effective_langs();
+    let numbers: Vec<String> =
+        text::words(&read_named.text, langs).into_iter().filter(|w| w.starts_with(|c: char| c.is_ascii_digit())).collect();
+    // Never award `NUMBER_FOUND` or run a duplicate named search when `read_named.text` contains no numeric token
+    // (e.g. `"Building 12345, Victoria"` or Thai `"113 ม. 18"` where `12345` stayed a postcode/number).
+    if numbers.is_empty() {
+        return out;
+    }
+    // (more than asked for, as "Street 3 Lane 1" and "Street 1 Lane 3" have the same words)
+    let more = Query { limit: p.limit.max(8), ..p.clone() };
+    let mut hits = search_shard_as(s, shard, if p.limit == 0 { p } else { &more }, memo, named, eff_pass);
+    let exact_done = out.3 && hits.3;
+    if pass == SearchPass::ExactOnly && !exact_done {
+        return (Vec::new(), false, false, false);
+    }
+    let parts: Vec<Vec<String>> = p.q.split(',').map(|t| text::words(t, langs)).collect();
+    // (without a comma the town stands before or behind it)
+    let is_typed = |h: &RankedHit| {
+        s.str(s.ent(h.hit.ent).name).is_some_and(|n| {
+            let n = text::words(&n, langs);
+            parts.contains(&n) || (parts.len() == 1 && !n.is_empty() && (parts[0].starts_with(&n) || parts[0].ends_with(&n)))
+        })
+    };
+    hits.0.retain(|h| {
+        s.str(s.ent(h.hit.ent).name).is_some_and(|n| {
+            let n = text::words(&n, langs);
+            numbers.iter().all(|w| n.contains(w))
+        })
+    });
+    // (the number is found, as that of a house is: the town alone does not come before "831-32, بغداد")
+    for h in &mut hits.0 {
+        h.hit.score += NUMBER_FOUND + if is_typed(h) { 0.2 } else { 0.0 };
+    }
+    hits.0.sort_by(|a, b| b.hit.score.total_cmp(&a.hit.score));
+    // (a house that was found gives way only to the very name that was typed)
+    let house = out.0.first().is_some_and(|h| h.hit.is_street_house() || (h.flags & HF_EXACT_HOUSE) != 0);
+    if hits.1 && hits.0.first().is_some_and(|h| !h.hit.is_street_house() && (!house || is_typed(h))) {
+        hits.0.truncate(p.limit);
+        return (hits.0, hits.1, hits.2, exact_done);
+    }
+    (out.0, out.1, out.2, exact_done)
+}
+
+/// What an exact house number adds to the score of its street.
+const NUMBER_FOUND: f32 = 1.2;
+
+/// Countries where many streets have no other name than a number (excluding `jp`, which uses `Han` +
+/// `with_chome`/`without_prefecture` directly without multiplying `Mode::Named` probes).
+fn has_numbered_names(cc: &str) -> bool {
+    text::PostcodeMode::from_cc(cc) == text::PostcodeMode::Asia
+        || matches!(cc, "bt" | "cn" | "kg" | "kp" | "kr" | "kz" | "mn" | "tj" | "tl" | "tm" | "tw")
+}
+
+/// A house with the number of the query on a street that the query names: every word of the street but its kind is in
+/// the query ("Simpang 126" is not in "Simpang 50", nor "Street 1 Lane 1" in "Street 1 Lane 3"), and every word before
+/// the first comma is in the name ("Ngách 604/158 đường Ngọc Thụy" is a lane, not a number on "Đường Ngọc Thụy").
+fn is_named_house(s: &Shard, p: &Query, read: &text::Parsed, hit: Option<&RankedHit>) -> bool {
+    let Some(h) = hit else { return false };
+    let e = s.ent(h.hit.ent);
+    let street_sid = if h.hit.is_street_house() {
+        e.name
+    } else if e.kind == 2 && (h.flags & HF_EXACT_HOUSE) != 0 && e.street != NONE {
+        e.street
+    } else {
+        return false;
+    };
+    let Some(name) = s.str(street_sid) else { return false };
+    let langs = s.effective_langs();
+    let syn = &s.meta.synonyms;
+    let name: Vec<String> = text::words(&name, langs).into_iter().map(|w| text::synonym_of(&w, syn).to_string()).collect();
+    let mut typed: Vec<String> = text::words(&p.q, langs).into_iter().map(|w| text::synonym_of(&w, syn).to_string()).collect();
+    let is_kind = |w: &str| text::is_street_kind(w, langs) || text::is_street_connector(w);
+    let named = name.iter().all(|w| match typed.iter().position(|t| t == w) {
+        Some(i) => {
+            typed.swap_remove(i);
+            true
+        }
+        None => is_kind(w),
+    });
+    let before = read.comma_at.map_or("", |at| &read.text[..at]);
+    named
+        && text::words(before, langs).iter().all(|w| {
+            let sw = text::synonym_of(w, syn);
+            name.iter().any(|nw| nw == sw) || is_kind(sw)
+        })
+}
+
+fn search_shard_read_as_address(
+    s: &Shard,
+    shard: u16,
+    p: &Query,
+    memo: Option<&Memo>,
+    pass: SearchPass,
+) -> (Vec<RankedHit>, bool, bool, bool) {
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     use text::PostcodeMode as Mode;
     let dual_mode = matches!(mode, Mode::Asia | Mode::Han | Mode::Caribbean | Mode::Central);
@@ -1385,7 +1640,7 @@ fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
     }
     // "Building 38, Tegal" and "No.1 Basic Education Primary School" are names of objects. When the number read as
     // a house is on no street, the query is read by the rules of every country too, and the better answer counts.
-    let house = |r: &RankedHit| r.hit.is_street_house() || (s.ent(r.hit.ent).kind == 2 && s.ent(r.hit.ent).hnr != NONE);
+    let house = |r: &RankedHit| r.hit.is_street_house() || (r.flags & HF_EXACT_HOUSE) != 0;
     if out.0.first().is_some_and(house) {
         return out;
     }
@@ -1402,16 +1657,19 @@ fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
         crate::caribbean::plain_ordinals(&mut p.to_mut().q);
     }
     let plain = search_shard_as(s, shard, &p, memo, text::PostcodeMode::Default, eff_pass);
+    let both_done = out.3 && plain.3;
+    if pass == SearchPass::ExactOnly && !both_done {
+        return (Vec::new(), false, false, false);
+    }
     // (an object that has the "number" as a word of its name has more of the query than a town without the number)
     let as_word = read_plain.nums.len() < read.nums.len();
     // Towns of the Caribbean and Central America have names that stand in many countries, and a town without the number
     // would come before "Casa 13, San José" and "B20, San Rafael" themselves.
     let label = || read.text.split_whitespace().count() < read_plain.text.split_whitespace().count();
     if matches!(mode, Mode::Caribbean | Mode::Central) && !plain.0.is_empty() && (as_word || label()) {
-        return (plain.0, plain.1, plain.2, out.3 && plain.3);
+        return (plain.0, plain.1, plain.2, both_done);
     }
     let score = |r: &[RankedHit]| r.first().map_or(f32::NEG_INFINITY, |h| h.hit.score);
-    let both_done = out.3 && plain.3;
     if plain.1 && !plain.0.is_empty() && (as_word || score(&plain.0) > score(&out.0)) {
         (plain.0, plain.1, plain.2, both_done)
     } else {
@@ -3921,6 +4179,8 @@ fn run(
     // ---- each entry checked against every word of the query
     let mut full = false;
     let mut kind_full = false;
+    let (mut as_typed, mut house_of_every_word, mut any_damped, mut any_not_every_word) = (false, false, false, false);
+    let mut misspelled: Vec<(f32, bool)> = Vec::new();
     let mut toks = [0u32; 96];
     let mut buf = String::new();
     let block = s.meta.cc == "jp";
@@ -4041,7 +4301,13 @@ fn run(
             Some(h) => h.ent_hot(id, Some(&mut toks)),
             None => s.ent_tokens(id, &mut toks, &mut cursor),
         };
-        if can_early_exit && ci >= 16 && full && n_top >= p.limit {
+        if can_early_exit
+            && ci >= 16
+            && full
+            && n_top >= p.limit
+            && (!any_damped || as_typed)
+            && (nums.is_empty() || !any_not_every_word || house_of_every_word)
+        {
             // Entries are sorted by `d.imp + type_bonus` (`kind==1` all share `0.03` and `tier == 0`), so once
             // scanning streets on a numbered query (`!nums.is_empty()`), no later street can have higher `imp`,
             // ties lose strictly on ascending `ent_id`, and POIs/places have strictly lower max non-imp scores by >= 1.25.
@@ -4686,10 +4952,14 @@ fn run(
         // when a distinctive (non-kind) query word is missing or words were dropped in `without_words`,
         // only allow house lookup if this street's own full display name matched (`cov >= 0.99`) with an
         // exact distinctive name word.
+        // ("Spitzstrassr 4, Reckingen VS": the whole street misspelled, in the town that was asked for)
+        let misspelled_here = typos && partial.is_none() && name_typo && kind_swaps == 0 && cov >= 0.99 && place_hits > 0;
         let allow_street_house = e.kind != 1
             || (!only_street_kind
                 && !swapped_street
-                && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
+                && ((unmatched_non_kind == 0 && partial.is_none())
+                    || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)
+                    || (misspelled_here && unmatched_non_kind <= 1)));
         // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
         // candidates that have none of those fields according to their hot row or cannot match houses)
         if !nums.is_empty() && ((e.nnum > 0 && allow_street_house) || e.has_pc || e.has_addr() || (e.kind == 0 && n_pc_towns > 0)) {
@@ -4737,6 +5007,7 @@ fn run(
             score += 0.2;
         }
         let mut pc_mismatch = false;
+        let mut damped = 0.0;
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
@@ -4998,6 +5269,9 @@ fn run(
                     house_k = k;
                     exact_house = bonus >= 1.2;
                     (hx, hy) = (x, y);
+                    if street_typo {
+                        damped += bonus * 0.6;
+                    }
                     score += if street_typo { bonus * 0.4 } else { bonus };
                     continue;
                 }
@@ -5164,18 +5438,42 @@ fn run(
         // house beats a houseless street segment (even one with higher OSM way importance or closer map bias)
         // while exact postcode + exact house still wins clearly (+0.85) (#59, #64, #75).
         let matched_adm = place_hits > 0 || (adm_any_mask & !kind_mask & !admin_qual_mask) != 0;
-        if exact_house && e.kind == 1 && !street_typo && !swapped_street && unmatched == 0 {
-            if cov >= 0.99 {
-                score += 0.80;
-            } else if (clean_name_mask & !kind_mask) != 0 && !only_street_kind {
-                // Multi-word street prefix (`"72 Rue James"` -> `"Rue James Watt 72"`, `"1/14 Milton "` ->
-                // `"Milton Road 1/14"`): keep exact house hits ahead of houseless exact-name streets/towns
-                // while leaving full-name exact houses (`cov >= 0.99`) strictly ahead by >= +1.0 point.
-                score += 0.70;
-            }
+        let full_street = e.kind == 1 && !swapped_street && cov >= 0.99;
+        // Issue #102: when a numeric token (`house_k`) is also an exact shard postcode (e.g. Swiss `"2615 Mon"`
+        // / `"2615 Monta"` where `2615` is Sonvilier's postcode and `Casa di montagna 2615` is in `7742 Poschiavo`),
+        // never award the partial-street (`cov < 0.99`) house bonus in a different postcode (`!exact_pc`).
+        // Full-street queries (`"Casa di montagna 2615"`, `cov >= 0.99`) still receive the full `+0.80` above.
+        let house_is_postcode = exact_house
+            && house_k < nums.len()
+            && (pc_word[..n_pc_word].iter().any(|&(pk, _)| pk as usize == house_k)
+                || (nums[house_k].1 == 4
+                    && nums[house_k].0.len() == 4
+                    && is_4digit_pc_cc
+                    && p.q.split_whitespace().next().is_some_and(|tok| norm_num(tok) == nums[house_k].0)));
+        let mut whole = 0.0;
+        if exact_house && full_street && unmatched == 0 {
+            whole += 0.80;
+        } else if exact_house
+            && e.kind == 1
+            && !street_typo
+            && !swapped_street
+            && unmatched == 0
+            && (clean_name_mask & !kind_mask) != 0
+            && !only_street_kind
+            && (!house_is_postcode || exact_pc)
+        {
+            // Multi-word street prefix (`"72 Rue James"` -> `"Rue James Watt 72"`, `"1/14 Milton "` ->
+            // `"Milton Road 1/14"`): keep exact house hits ahead of houseless exact-name streets/towns
+            // while leaving full-name exact houses (`cov >= 0.99`) strictly ahead by >= +1.0 point.
+            whole += 0.70;
         }
-        if same_region_mismatch && !exact_pc && num != NONE && !street_typo && !swapped_street && cov >= 0.99 && matched_adm {
-            score += 1.45;
+        if same_region_mismatch && !exact_pc && num != NONE && full_street && matched_adm {
+            whole += 1.45;
+        }
+        if street_typo {
+            damped += whole;
+        } else {
+            score += whole;
         }
         if has_filter {
             let kept = if is_house { allow_houses && cc_ok } else { entry_ok };
@@ -5243,7 +5541,8 @@ fn run(
         if pc_mismatch && !exact_pc {
             hflags |= HF_PC_MISMATCH;
         }
-        if can_early_exit && tier >= 0 && (n_top < p.limit || score > top_floor) {
+        let every_word = unmatched_non_kind == 0 && partial.is_none();
+        if can_early_exit && tier >= 0 && damped == 0.0 && (!typos || every_word) && (n_top < p.limit || score > top_floor) {
             // Maintain `n_top` actual `tier >= 0` hits pairwise separated by `>= 800.0 m` (`2 * 400.0 m`).
             // By the triangle inequality, no single kept hit in `push_dedup` (`< 400.0 m` dedup radius) can
             // collapse two slots, so `out` is guaranteed to contain `>= n_top` distinct hits with `score >= top_floor`.
@@ -5276,6 +5575,18 @@ fn run(
             }
         }
         hits.push((RankedHit { hit: Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, flags: hflags }, hit_name, e.kind, tier));
+        if typos {
+            // ("Улциа 11" is the street "Улица 11", not number 11 on "Улица 34")
+            as_typed |= e.kind == 1
+                && every_word
+                && !only_street_kind
+                && !swapped_street
+                && (!street_typo || (num_named != 0 && num == NONE && missing == 0));
+            house_of_every_word |= every_word && (exact_house || matched_poi_hnr);
+            any_damped |= damped > 0.0;
+            any_not_every_word |= !every_word;
+            misspelled.push((damped, every_word));
+        }
         // (its other places in the list only when they are not next to it)
         let apart = |x: i32, y: i32| metres(hx as f64 / unit, hy as f64 / unit, x as f64 / unit, y as f64 / unit) >= 400.0;
         for &(num, x, y) in places.iter().filter(|p| num != NONE && apart(p.1, p.2)) {
@@ -5285,6 +5596,20 @@ fn run(
                 e.kind,
                 tier,
             ));
+            if typos {
+                misspelled.push(misspelled[misspelled.len() - 1]);
+            }
+        }
+    }
+    // The number on a misspelled street counts for less, for it may be a neighbour of the street that is meant. When no
+    // street has the words as typed, there is no such street. And when a house has every word, one of them misspelled,
+    // a house without one of the words is not what was asked for: "Ligist 20" for "Grabenwarh 20, Ligist".
+    for (h, &(damped, every_word)) in hits.iter_mut().zip(&misspelled) {
+        if !as_typed {
+            h.0.hit.score += damped;
+        }
+        if house_of_every_word && !every_word {
+            h.0.hit.score -= 1.0;
         }
     }
     stage::add(Stage::Score, t2);

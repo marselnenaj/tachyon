@@ -376,6 +376,99 @@ pub fn roles(segs: &[Vec<&str>]) -> Vec<Vec<Role>> {
     out
 }
 
+/// The roles when the numbers of the first part that has some are those of a name: "Jalan 18/2, Petaling Jaya",
+/// "Mentiri, Simpang 186-13". A bare number of four digits or more may be a postcode.
+pub fn name_roles(segs: &[Vec<&str>]) -> Vec<Vec<Role>> {
+    let mut out: Vec<Vec<Role>> = segs.iter().map(|s| vec![Role::Any; s.len()]).collect();
+    let bare = |t: &str| t.len() >= 4 && t.bytes().all(|b| b.is_ascii_digit());
+    let of_name = |t: &str| has_digit(t) && !is_postcode(t) && !bare(clean(t));
+    if let Some((s, r)) = segs.iter().zip(&mut out).find(|(s, _)| s.iter().any(|t| of_name(t))) {
+        for (_, r) in s.iter().zip(r).filter(|(t, _)| of_name(t)) {
+            *r = Role::Text;
+        }
+    }
+    out
+}
+
+/// The short form of a Japanese address with its first number written as what it is: `浜脇2-1-13` is block 1, house 13 in
+/// the second chome of 浜脇, so `浜脇2丁目1-13`. Also returns the numbers as typed (`2-1-13`). Expects `q` with its numbers
+/// normalized.
+pub fn with_chome(q: &str) -> Option<(String, &str)> {
+    let mut before = ' ';
+    for (i, c) in q.char_indices() {
+        if c.is_ascii_digit() && is_han(before) && !matches!(before, '目' | '条' | '番' | '号' | '線' | '第') {
+            let run = &q[i..];
+            let run = &run[..run.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(run.len())];
+            if let Some((chome, rest)) = run.split_once('-') {
+                if chome.len() <= 2 && !chome.starts_with('0') && rest.starts_with(|c: char| c.is_ascii_digit()) {
+                    let name = q[..i].trim_end();
+                    return Some((format!("{name}{chome}丁目{}", &q[i + chome.len() + 1..]), run));
+                }
+            }
+        }
+        if !c.is_whitespace() {
+            before = c;
+        }
+    }
+    None
+}
+
+const PREFECTURES: [&str; 47] = [
+    "北海道",
+    "青森県",
+    "岩手県",
+    "宮城県",
+    "秋田県",
+    "山形県",
+    "福島県",
+    "茨城県",
+    "栃木県",
+    "群馬県",
+    "埼玉県",
+    "千葉県",
+    "東京都",
+    "神奈川県",
+    "新潟県",
+    "富山県",
+    "石川県",
+    "福井県",
+    "山梨県",
+    "長野県",
+    "岐阜県",
+    "静岡県",
+    "愛知県",
+    "三重県",
+    "滋賀県",
+    "京都府",
+    "大阪府",
+    "兵庫県",
+    "奈良県",
+    "和歌山県",
+    "鳥取県",
+    "島根県",
+    "岡山県",
+    "広島県",
+    "山口県",
+    "徳島県",
+    "香川県",
+    "愛媛県",
+    "高知県",
+    "福岡県",
+    "佐賀県",
+    "長崎県",
+    "熊本県",
+    "大分県",
+    "宮崎県",
+    "鹿児島県",
+    "沖縄県",
+];
+
+/// A Japanese address without the prefecture that it begins with.
+pub fn without_prefecture(q: &str) -> Option<&str> {
+    let q = q.trim_start();
+    PREFECTURES.iter().find_map(|p| q.strip_prefix(p)).map(str::trim_start).filter(|rest| !rest.is_empty())
+}
+
 /// A house number of the map that does not begin with a digit of ours, without its label: `No. 153`, `৫৭`, `Building 27`.
 pub fn number_key(n: &str) -> String {
     let n = n.trim();
@@ -393,6 +486,20 @@ mod tests {
     fn read(q: &str) -> (Vec<String>, String) {
         let p = crate::text::parse_for(q, crate::text::PostcodeMode::Asia);
         (p.nums.into_iter().map(|n| n.0).collect(), p.text)
+    }
+
+    #[test]
+    fn short_japanese_numbers() {
+        assert_eq!(with_chome("別府市浜脇2-1-13"), Some(("別府市浜脇2丁目1-13".into(), "2-1-13")));
+        assert_eq!(with_chome("東京都 渋谷区 神宮前 1-6-10 101号室"), Some(("東京都 渋谷区 神宮前1丁目6-10 101号室".into(), "1-6-10")));
+        assert_eq!(with_chome("〒874-0947 浜脇2-1"), Some(("〒874-0947 浜脇2丁目1".into(), "2-1")));
+        // the chome is there already, a postcode, a block of four digits, one number
+        for q in ["浜脇2丁目1-13", "874-0947 別府市", "天王町1002-3", "竹迫町1901", "Jingumae 1-6-10"] {
+            assert_eq!(with_chome(q), None, "{q}");
+        }
+        assert_eq!(without_prefecture("島根県 浜田市竹迫町1901"), Some("浜田市竹迫町1901"));
+        assert_eq!(without_prefecture("浜田市竹迫町1901"), None);
+        assert_eq!(without_prefecture("島根県"), None);
     }
 
     #[test]
