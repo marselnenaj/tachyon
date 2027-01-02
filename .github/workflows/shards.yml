@@ -114,10 +114,10 @@ jobs:
           df -h
           free -h
 
-      - name: Install tools (zstd, oras, duckdb)
+      - name: Install tools (zstd, aria2, oras, duckdb)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd unzip python3
+          sudo apt-get install -y -qq zstd unzip python3 aria2
           curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz" -o oras.tar.gz
           printf '%s  oras.tar.gz\n' "$ORAS_SHA256" | sha256sum -c -
           tar -xzf oras.tar.gz oras
@@ -226,14 +226,51 @@ jobs:
           download_resumable() {
             url="$1"
             out="$2"
-            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              if curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - -A "$UA" --connect-timeout 30 --speed-limit 150000 --speed-time 90 "$url" -o "$out"; then
+            case "$url" in
+              https://*) ;;
+              *)
+                echo "Refusing non-HTTPS download URL: $url" >&2
+                return 1
+                ;;
+            esac
+            for attempt in 1 2 3 4 5 6; do
+              if aria2c \
+                --continue=true \
+                --allow-overwrite=true \
+                --auto-file-renaming=false \
+                --file-allocation=none \
+                --check-certificate=true \
+                --min-tls-version=TLSv1.2 \
+                --user-agent="$UA" \
+                --max-connection-per-server=4 \
+                --split=4 \
+                --min-split-size=16M \
+                --lowest-speed-limit=400K \
+                --connect-timeout=30 \
+                --timeout=60 \
+                --max-tries=5 \
+                --retry-wait=10 \
+                --summary-interval=60 \
+                --console-log-level=warn \
+                -d "$(dirname "$out")" \
+                -o "$(basename "$out")" \
+                "$url"; then
+                rm -f "${out}.aria2"
                 return 0
               fi
-              echo "Download attempt $attempt for $out interrupted or throttled, resuming in 15s..." >&2
+              echo "aria2c attempt $attempt for $out interrupted or throttled (<400 KB/s), resuming in 15s..." >&2
               sleep 15
             done
-            echo "Failed to download $url after 12 attempts" >&2
+            echo "aria2c failed for $out after 6 attempts; cleaning partial segments and falling back to curl..." >&2
+            rm -f "$out" "${out}.aria2"
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+              if curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - -A "$UA" --connect-timeout 30 --speed-limit 450000 --speed-time 60 "$url" -o "$out"; then
+                return 0
+              fi
+              echo "curl fallback attempt $attempt for $out interrupted or throttled (<450 KB/s), resuming in 15s..." >&2
+              sleep 15
+            done
+            echo "Failed to download $url after aria2c and curl fallback" >&2
             return 1
           }
 
